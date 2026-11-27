@@ -4,9 +4,9 @@ import {
   roundRect,
   Spring,
   spinePoint,
-  trapezoidPath,
   type SpineOptions,
   type Vec2,
+  trapezoidPath,
 } from '../core/kurocat-adapted.ts';
 import type {
   Hand,
@@ -14,7 +14,17 @@ import type {
   Score,
   VisualNoteEvent,
 } from '../core/types.ts';
-import { midiToLabel } from '../music/scores.ts';
+import {
+  drawDancingNote,
+  drawProjectedPageStaff,
+  pageSpanBars,
+  pickDancingNoteVariant,
+  samplePageMelody,
+  shouldAutoTurnPage,
+  spellMidi,
+  type DancingNoteVariant,
+  type PageQuad,
+} from './notation.ts';
 import {
   BLACK_MIDIS,
   PIANO,
@@ -31,7 +41,8 @@ const BOOK = { x: 374, y: 440, w: 212, h: 82 } as const;
 const REST_LEFT_X = 392;
 const REST_RIGHT_X = 568;
 const REST_PAW_Y = PIANO.keyY + 8;
-const PAGE_TURN_DURATION_MS = 780;
+const PAGE_TURN_DURATION_MS = 920;
+const MANUAL_TIE_DURATION_MS = 760;
 
 interface Paw {
   side: Hand;
@@ -40,6 +51,7 @@ interface Paw {
   targetX: number;
   targetY: number;
   glow: number;
+  poseBlend: number;
 }
 
 interface KeyPress {
@@ -49,14 +61,23 @@ interface KeyPress {
   velocity: number;
 }
 
-interface Bubble {
+interface DancingNote {
   x: number;
   y: number;
-  label: string;
+  vx: number;
+  vy: number;
   createdAt: number;
   lifetime: number;
-  side: Hand;
+  variant: DancingNoteVariant;
+  accidental: 'sharp' | 'flat' | null;
+  hand: Hand;
+  highRegister: boolean;
+  phase: number;
+  spinDir: number;
+  baseScale: number;
 }
+
+type SparkleKind = 'note' | 'glint' | 'heart';
 
 interface Sparkle {
   x: number;
@@ -67,14 +88,102 @@ interface Sparkle {
   createdAt: number;
   lifetime: number;
   glyph: string;
+  kind: SparkleKind;
+}
+
+interface ProjectedPage {
+  quad: PageQuad;
+  ctrlTopX: number;
+  ctrlTopY: number;
+  ctrlOuterX: number;
+  ctrlOuterY: number;
+  cosPhi: number;
+  sinPhi: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function smoothstep(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
 function projectPianoX(x: number): number {
   return PIANO.centerX + (x - PIANO.centerX) * 1.0;
+}
+
+/**
+ * True 3D perspective projection of a spine-hinged turning music sheet.
+ * The V-book spine sits closest to the viewer (`centerX`); pages open away
+ * toward the cat (`z = R * sin(phi)`) with camera elevation pitch & foreshortening.
+ */
+function projectTurningPage(progress: number): ProjectedPage {
+  const centerX = BOOK.x + BOOK.w * 0.5;
+  const spineTopY = BOOK.y + 1;
+  const spineBotY = BOOK.y + BOOK.h - 2;
+  const halfSpan = BOOK.w * 0.5 + 1;
+  const restAngle = 0.22;
+
+  let phi: number;
+  let curlPeakY: number;
+  let liftBonus = 0;
+
+  if (progress < 0.16) {
+    const t = smoothstep(progress / 0.16);
+    phi = restAngle + t * 0.08;
+    curlPeakY = t * 7;
+    liftBonus = t * 3;
+  } else if (progress <= 0.86) {
+    const u = smoothstep((progress - 0.16) / 0.70);
+    phi = lerp(restAngle + 0.08, Math.PI - restAngle - 0.04, u);
+    curlPeakY = Math.sin(phi) * 11;
+    liftBonus = Math.sin(phi) * 4;
+  } else {
+    const s = (progress - 0.86) / 0.14;
+    const flutter = Math.sin(s * Math.PI) * (1 - s);
+    phi = Math.PI - restAngle - flutter * 0.06;
+    curlPeakY = flutter * 4;
+    liftBonus = flutter * 2;
+  }
+
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+  const z = halfSpan * sinPhi;
+  const x3d = halfSpan * cosPhi;
+  const persp = 1 - z * 0.0013;
+
+  const outerTopX = centerX + x3d * persp;
+  const outerTopY = spineTopY - z * 0.26 - liftBonus;
+  const outerBotX = centerX + x3d * persp * 0.97;
+  const outerBotY = BOOK.y + BOOK.h - 4 - z * 0.22;
+
+  const belly = sinPhi * 9;
+  const ctrlTopX = centerX + (outerTopX - centerX) * 0.52 + belly;
+  const ctrlTopY = lerp(spineTopY, outerTopY, 0.55) - curlPeakY;
+  const ctrlOuterX = lerp(outerTopX, outerBotX, 0.5) + cosPhi * 3 + belly * 0.45;
+  const ctrlOuterY = lerp(outerTopY, outerBotY, 0.5) - curlPeakY * 0.25;
+
+  return {
+    quad: {
+      spineTop: { x: centerX, y: spineTopY },
+      outerTop: { x: outerTopX, y: outerTopY },
+      outerBot: { x: outerBotX, y: outerBotY },
+      spineBot: { x: centerX, y: spineBotY },
+      curlPeakY,
+    },
+    ctrlTopX,
+    ctrlTopY,
+    ctrlOuterX,
+    ctrlOuterY,
+    cosPhi,
+    sinPhi,
+  };
 }
 
 export class PianoCatCanvas {
@@ -97,6 +206,10 @@ export class PianoCatCanvas {
   private gazeX = new Spring(0, 3.0, 0.82);
   private gazeY = new Spring(0, 3.0, 0.82);
   private tieSwing = new Spring(0, 6.2, 0.70);
+  private tailFlick = new Spring(0, 2.6, 0.58);
+  private ribbonSwing = new Spring(0, 3.2, 0.55);
+  private leftEarTwitch = new Spring(0, 11, 0.48);
+  private rightEarTwitch = new Spring(0, 11, 0.48);
 
   private leftPaw: Paw;
   private rightPaw: Paw;
@@ -106,12 +219,44 @@ export class PianoCatCanvas {
   private pageLastMoveAt = Number.NEGATIVE_INFINITY;
   private pageTurnProgress = 0;
   private flippingPage = false;
-  private tiePatUntil = Number.NEGATIVE_INFINITY;
+  private pageTurnToken = 0;
+  private countedTurnToken = -1;
+  private pageIndex = 0;
+  private nextTurnBar = -1;
+  private deferAutoTurn = false;
+  private prevBar = -1;
+  private prevState: PlaybackSnapshot['state'] = 'idle';
+  private lastNodAt = Number.NEGATIVE_INFINITY;
+  private tiePatStartAt = Number.NEGATIVE_INFINITY;
+  private tieGlintStartAt = Number.NEGATIVE_INFINITY;
+  private petUntil = Number.NEGATIVE_INFINITY;
+  private petSide = 1;
+  private lastGlobalClickAt = Number.NEGATIVE_INFINITY;
   private typingEnergy = 0;
+  private musicalImmersion = 0;
+  private frameNow = 0;
+  private snapshot: PlaybackSnapshot | null = null;
+  private settling = false;
+  private settleProgress = 0;
+  private wasSettling = false;
+  private clipSparked = false;
+  private reading = false;
+  private lastMelodyNoteAt = Number.NEGATIVE_INFINITY;
+  private lastBassNoteAt = Number.NEGATIVE_INFINITY;
+  private noteSpawnCount = 0;
+
+  // Natural non-clockwork blinking & spontaneous ear twitches
+  private nextBlinkAt = 2_400;
+  private blinkStartAt = Number.NEGATIVE_INFINITY;
+  private blinkDuration = 105;
+  private doubleBlinkPending = false;
+  private nextEarTwitchAt = 4_200;
+  private sereneUntil = Number.NEGATIVE_INFINITY;
+  private nextSereneCheckAt = 6_000;
 
   private pendingNotes: VisualNoteEvent[] = [];
   private keyPresses = new Map<number, KeyPress>();
-  private bubbles: Bubble[] = [];
+  private dancingNotes: DancingNote[] = [];
   private sparkles: Sparkle[] = [];
 
   constructor(
@@ -130,19 +275,21 @@ export class PianoCatCanvas {
 
     this.leftPaw = {
       side: 'left',
-      x: new Spring(REST_LEFT_X, 8.4, 0.80),
-      y: new Spring(REST_PAW_Y, 8.4, 0.80),
+      x: new Spring(REST_LEFT_X, 8.6, 0.80),
+      y: new Spring(REST_PAW_Y, 8.6, 0.80),
       targetX: REST_LEFT_X,
       targetY: REST_PAW_Y,
       glow: 0,
+      poseBlend: 0,
     };
     this.rightPaw = {
       side: 'right',
-      x: new Spring(REST_RIGHT_X, 8.4, 0.80),
-      y: new Spring(REST_PAW_Y, 8.4, 0.80),
+      x: new Spring(REST_RIGHT_X, 8.6, 0.80),
+      y: new Spring(REST_PAW_Y, 8.6, 0.80),
       targetX: REST_RIGHT_X,
       targetY: REST_PAW_Y,
       glow: 0,
+      poseBlend: 0,
     };
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -154,7 +301,13 @@ export class PianoCatCanvas {
     this.score = score;
     this.pendingNotes = [];
     this.keyPresses.clear();
-    this.bubbles = [];
+    this.dancingNotes = [];
+    this.pageIndex = 0;
+    this.nextTurnBar = -1;
+    this.deferAutoTurn = false;
+    this.prevBar = -1;
+    this.wasSettling = false;
+    this.sereneUntil = Number.NEGATIVE_INFINITY;
     this.leftPaw.targetX = REST_LEFT_X;
     this.leftPaw.targetY = REST_PAW_Y;
     this.rightPaw.targetX = REST_RIGHT_X;
@@ -191,35 +344,146 @@ export class PianoCatCanvas {
     this.cursorLastMoveAt = nowMs;
   }
 
-  public onMouseDown(button: 'left' | 'right', nowMs = performance.now()): void {
-    if (button === 'left') {
-      const edgeX = BOOK.x + BOOK.w - 18;
-      const edgeY = BOOK.y + 8;
-      for (let i = 0; i < 5; i++) this.spawnSparkle(edgeX, edgeY, nowMs, 1.1);
-      this.pageLastMoveAt = nowMs;
-      this.pageTurnProgress = 0;
+  public onMouseDown(
+    button: 'left' | 'right',
+    meta?: { nx?: number; ny?: number; local?: boolean },
+    nowMs = performance.now(),
+  ): void {
+    if (meta?.local && meta.nx !== undefined && meta.ny !== undefined) {
+      const world = this.normalizedToWorld(meta.nx, meta.ny);
+      const breath = Math.sin(nowMs * 0.0022) * 1.7;
+      const head = spinePoint(0.24, breath, this.spineOptions());
+
+      // Head / ears petting zone
+      if (Math.hypot((world.x - head.x) / 68, (world.y - (head.y - 4)) / 56) <= 1) {
+        this.startPetting(nowMs, world.x < head.x ? -1 : 1);
+        return;
+      }
+
+      // Tie / chest zone
+      if (Math.abs(world.x - CAT.centerX) <= 44 && world.y >= 204 && world.y <= 316) {
+        this.startTiePat(nowMs);
+        return;
+      }
+
+      // Music book zone
+      if (
+        world.x >= BOOK.x - 18 &&
+        world.x <= BOOK.x + BOOK.w + 18 &&
+        world.y >= BOOK.y - 26 &&
+        world.y <= BOOK.y + BOOK.h + 16
+      ) {
+        this.startPageTurn(nowMs, 'manual');
+        return;
+      }
+
+      // Fluffy tail zone
+      const hip = spinePoint(0.82, breath, this.spineOptions());
+      if (
+        world.x >= hip.x + 36 &&
+        world.x <= hip.x + 128 &&
+        world.y >= hip.y - 115 &&
+        world.y <= hip.y + 18
+      ) {
+        this.startTailWag(nowMs);
+        return;
+      }
+
+      if (button === 'right') {
+        this.startTiePat(nowMs);
+      } else {
+        this.startPageTurn(nowMs, 'manual');
+      }
       return;
     }
 
-    const tieX = CAT.centerX;
-    const tieY = CAT.topY + CAT.height * 0.43 + 28;
-    for (let i = 0; i < 4; i++) this.spawnSparkle(tieX, tieY, nowMs, 0.9);
-    this.tiePatUntil = nowMs + 680;
-    this.tieSwing.kick(5.4);
+    // Unfocused global mouse click: gentle debounce so normal desktop work stays serene
+    if (button === 'right') {
+      if (nowMs - this.tiePatStartAt > 1_500) this.startTiePat(nowMs);
+      return;
+    }
+    if (nowMs - this.lastGlobalClickAt > 1_500) {
+      this.lastGlobalClickAt = nowMs;
+      this.startPageTurn(nowMs, 'manual');
+    }
   }
 
-  private spawnSparkle(x: number, y: number, nowMs: number, intensity: number): void {
+  private normalizedToWorld(nx: number, ny: number): Vec2 {
+    const px = nx * this.cssWidth;
+    const py = ny * this.cssHeight;
+    if (this.petMode) {
+      const scale = Math.min(this.cssWidth / PET_VIEW.w, this.cssHeight / PET_VIEW.h);
+      const offsetX = (this.cssWidth - PET_VIEW.w * scale) / 2 - PET_VIEW.x * scale;
+      const offsetY = (this.cssHeight - PET_VIEW.h * scale) / 2 - PET_VIEW.y * scale;
+      return { x: (px - offsetX) / scale, y: (py - offsetY) / scale };
+    }
+    const scale = Math.min(this.cssWidth / W, this.cssHeight / H);
+    const offsetX = (this.cssWidth - W * scale) / 2;
+    const offsetY = (this.cssHeight - H * scale) / 2;
+    return { x: (px - offsetX) / scale, y: (py - offsetY) / scale };
+  }
+
+  private startPetting(nowMs: number, side: number): void {
+    this.petUntil = nowMs + 1_150;
+    this.petSide = side;
+    this.headTilt.kick(side * -0.22);
+    this.squash.kick(-0.55);
+    this.tailFlick.kick(1.25);
+    if (side < 0) this.leftEarTwitch.kick(-2.2);
+    else this.rightEarTwitch.kick(2.2);
+
+    const breath = Math.sin(nowMs * 0.0022) * 1.7;
+    const head = spinePoint(0.24, breath, this.spineOptions());
+    for (let i = 0; i < 3; i++) {
+      this.spawnSparkle(head.x + side * 14, head.y - 26, nowMs, 0.85, i === 1 ? 'note' : 'heart');
+    }
+  }
+
+  private startTailWag(nowMs: number): void {
+    this.tailFlick.kick(2.5);
+    this.squash.kick(-0.45);
+    this.leftEarTwitch.kick(-1.5);
+    this.rightEarTwitch.kick(1.5);
+    const breath = Math.sin(nowMs * 0.0022) * 1.7;
+    const hip = spinePoint(0.82, breath, this.spineOptions());
+    this.spawnSparkle(hip.x + 86, hip.y - 84, nowMs, 0.85, 'note');
+    this.spawnSparkle(hip.x + 92, hip.y - 96, nowMs, 0.75, 'heart');
+  }
+
+  private startTiePat(nowMs: number): void {
+    this.tiePatStartAt = nowMs;
+    this.tieGlintStartAt = nowMs + MANUAL_TIE_DURATION_MS * 0.42;
+    this.tieSwing.kick(4.6);
+    this.squash.kick(-0.55);
+    this.tailFlick.kick(0.95);
+    const breath = Math.sin(nowMs * 0.0022) * 1.7;
+    const neck = spinePoint(0.38, breath, this.spineOptions());
+    for (let i = 0; i < 3; i++) {
+      this.spawnSparkle(neck.x, neck.y + 28, nowMs, 0.78, 'glint');
+    }
+  }
+
+  private spawnSparkle(
+    x: number,
+    y: number,
+    nowMs: number,
+    intensity: number,
+    kind: SparkleKind = 'note',
+  ): void {
     const angle = Math.random() * Math.PI * 2;
-    const speed = (0.5 + Math.random() * 1.4) * intensity;
+    const speed = (0.4 + Math.random() * 1.2) * intensity;
+    const glyph =
+      kind === 'heart' ? '♥' : kind === 'glint' ? '✦' : Math.random() > 0.5 ? '♪' : '♫';
     this.sparkles.push({
-      x: x + (Math.random() - 0.5) * 18,
-      y: y + (Math.random() - 0.5) * 18,
+      x: x + (Math.random() - 0.5) * 16,
+      y: y + (Math.random() - 0.5) * 14,
       vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed - 0.5,
-      size: 9 + Math.random() * 8,
+      vy: Math.sin(angle) * speed - 0.48,
+      size: kind === 'glint' ? 10 + Math.random() * 6 : 9 + Math.random() * 7,
       createdAt: nowMs,
-      lifetime: 1_050 + Math.random() * 750,
-      glyph: Math.random() > 0.5 ? '♪' : '♫',
+      lifetime: kind === 'glint' ? 820 + Math.random() * 380 : 1_050 + Math.random() * 680,
+      glyph,
+      kind,
     });
     if (this.sparkles.length > 42) this.sparkles.splice(0, this.sparkles.length - 42);
   }
@@ -233,21 +497,62 @@ export class PianoCatCanvas {
     this.canvas.height = Math.round(this.cssHeight * this.dpr);
   }
 
+  private startPageTurn(nowMs: number, kind: 'auto' | 'manual'): boolean {
+    if (this.pageTurnToken > 0 && nowMs - this.pageLastMoveAt < PAGE_TURN_DURATION_MS) return false;
+    const edgeX = BOOK.x + BOOK.w - 14;
+    const edgeY = BOOK.y - 6;
+    const count = kind === 'manual' ? 3 : 2;
+    for (let i = 0; i < count; i++) {
+      this.spawnSparkle(edgeX, edgeY, nowMs, kind === 'manual' ? 0.9 : 0.6, i === 0 ? 'glint' : 'note');
+    }
+    this.pageLastMoveAt = nowMs;
+    this.pageTurnProgress = 0;
+    this.pageTurnToken += 1;
+    this.tailFlick.kick(kind === 'manual' ? 1.1 : 0.75);
+    this.ribbonSwing.kick(kind === 'manual' ? -1.4 : -0.9);
+    if (kind === 'manual') this.deferAutoTurn = true;
+    return true;
+  }
+
+  private recomputePageTurn(now: number): void {
+    const elapsed = now - this.pageLastMoveAt;
+    this.flippingPage = this.pageTurnToken > 0 && elapsed >= 0 && elapsed < PAGE_TURN_DURATION_MS;
+    this.pageTurnProgress = this.flippingPage ? clamp(elapsed / PAGE_TURN_DURATION_MS, 0, 1) : 0;
+    if (
+      this.pageTurnToken > 0 &&
+      elapsed >= PAGE_TURN_DURATION_MS * 0.96 &&
+      this.countedTurnToken !== this.pageTurnToken
+    ) {
+      this.pageIndex += 1;
+      this.countedTurnToken = this.pageTurnToken;
+    }
+  }
+
   private activateNote(event: VisualNoteEvent, now: number): void {
-    // Cat faces the viewer: musical right hand (treble) is on viewer's left (`leftPaw`),
-    // musical left hand (bass) is on viewer's right (`rightPaw`).
+    // Cat faces viewer: musical right hand (treble) is viewer's left (`leftPaw`),
+    // musical left hand (bass) is viewer's right (`rightPaw`).
     let side: Hand = event.hand === 'right' ? 'left' : 'right';
-    if (this.flippingPage && side === 'right') side = 'left';
-    if (now < this.tiePatUntil && side === 'left') side = 'right';
+    const pattingTie = now - this.tiePatStartAt < MANUAL_TIE_DURATION_MS;
+    const leftBusy = this.settling || pattingTie;
+    const rightBusy = this.flippingPage;
+    if (side === 'left' && leftBusy) side = 'right';
+
     const key = keyGeometry(event.midi);
     const keyX = projectPianoX(key.x + key.w * 0.5);
-    const keyY = key.black
-      ? PIANO.keyY + PIANO.keyH * 0.52
-      : PIANO.keyY + 12;
-    const paw = side === 'left' ? this.leftPaw : this.rightPaw;
-    paw.targetX = keyX;
-    paw.targetY = keyY;
-    paw.glow = 1;
+    const keyY = key.black ? PIANO.keyY + PIANO.keyH * 0.52 : PIANO.keyY + 12;
+
+    // While rightPaw turns a page, keep leftPaw gracefully on treble keys
+    // instead of pulling both paws onto the center book.
+    if (!(side === 'right' && rightBusy)) {
+      const paw = side === 'left' ? this.leftPaw : this.rightPaw;
+      const reachableX =
+        side === 'left'
+          ? Math.min(keyX, PIANO.centerX + 26)
+          : Math.max(keyX, PIANO.centerX - 26);
+      paw.targetX = reachableX;
+      paw.targetY = keyY;
+      paw.glow = 1;
+    }
 
     const visibleDuration = clamp(event.durationMs + 170, 220, 1_200);
     this.keyPresses.set(event.midi, {
@@ -256,56 +561,245 @@ export class PianoCatCanvas {
       side,
       velocity: event.velocity,
     });
-    if (event.hand === 'right' && this.bubbles.length < 10) {
-      this.bubbles.push({
-        x: keyX,
-        y: keyY - 14,
-        label: midiToLabel(event.midi),
-        createdAt: now,
-        lifetime: 760,
-        side,
-      });
+
+    if (event.hand === 'right') {
+      this.pushDancingNote(event, keyX, keyY, now);
+    } else if (event.velocity >= 0.34 && now - this.lastBassNoteAt > 340) {
+      this.pushDancingNote(event, keyX, keyY, now);
     }
 
     this.typingEnergy = Math.min(1.25, this.typingEnergy + 0.34 * event.velocity);
-    this.bounce.kick((side === 'left' ? -1 : 1) * 0.75);
-    this.sway.kick((side === 'left' ? -1 : 1) * 0.65);
-    this.squash.kick(1.1);
+    this.bounce.kick((side === 'left' ? -1 : 1) * 0.72);
+    this.sway.kick((side === 'left' ? -1 : 1) * 0.62);
+    this.squash.kick(1.02);
+    this.ribbonSwing.kick((side === 'left' ? -1 : 1) * 0.25);
+  }
+
+  private pushDancingNote(
+    event: VisualNoteEvent,
+    keyX: number,
+    keyY: number,
+    now: number,
+  ): void {
+    if (this.dancingNotes.length >= 9) return;
+    const isMelody = event.hand === 'right';
+    const isChord = isMelody && now - this.lastMelodyNoteAt < 30;
+    if (isMelody && !isChord && now - this.lastMelodyNoteAt < 75) return;
+
+    const idx = this.noteSpawnCount++;
+    const fanDir = isChord ? (idx % 2 === 0 ? -1 : 1) : (Math.random() < 0.5 ? -1 : 1);
+    const spawnX = clamp(
+      keyX + (isChord ? fanDir * 14 : (Math.random() - 0.5) * 10),
+      PIANO.x + 26,
+      PIANO.x + PIANO.w - 26,
+    );
+    const spawnY = keyY - 24;
+    const { accidental } = spellMidi(event.midi, this.score.accidentalStyle);
+
+    this.dancingNotes.push({
+      x: spawnX,
+      y: spawnY,
+      vx: isMelody
+        ? fanDir * (isChord ? 0.56 : 0.26) + (Math.random() - 0.5) * 0.22
+        : (Math.random() - 0.5) * 0.30,
+      vy: isMelody
+        ? -(1.90 + event.velocity * 1.05)
+        : -(1.50 + event.velocity * 0.75),
+      createdAt: now,
+      lifetime: isMelody ? 1_220 : 1_060,
+      variant: pickDancingNoteVariant(event.durationBeats, idx),
+      accidental,
+      hand: event.hand,
+      highRegister: event.midi >= 74,
+      phase: idx * 1.37,
+      spinDir: idx % 2 === 0 ? 1 : -1,
+      baseScale: isMelody ? 1.16 + event.velocity * 0.22 : 1.00,
+    });
+
+    if (isMelody) this.lastMelodyNoteAt = now;
+    else this.lastBassNoteAt = now;
+  }
+
+  private updateNaturalBehavior(now: number, playing: boolean): void {
+    if (now >= this.nextBlinkAt) {
+      this.blinkStartAt = now;
+      this.blinkDuration = 95 + Math.random() * 40;
+      if (this.doubleBlinkPending) {
+        this.doubleBlinkPending = false;
+        this.nextBlinkAt = now + 2_600 + Math.random() * 3_200;
+      } else if (Math.random() < 0.22) {
+        this.doubleBlinkPending = true;
+        this.nextBlinkAt = now + 220;
+      } else {
+        this.nextBlinkAt = now + 2_400 + Math.random() * 3_400;
+      }
+    }
+
+    if (now >= this.nextEarTwitchAt) {
+      const pickLeft = Math.random() < 0.5;
+      if (pickLeft) this.leftEarTwitch.kick((Math.random() < 0.5 ? -1 : 1) * 1.4);
+      else this.rightEarTwitch.kick((Math.random() < 0.5 ? -1 : 1) * 1.4);
+      this.nextEarTwitchAt = now + 3_400 + Math.random() * 4_200;
+    }
+
+    if (playing && now >= this.nextSereneCheckAt) {
+      this.nextSereneCheckAt = now + 5_500 + Math.random() * 4_000;
+      if (this.musicalImmersion > 0.45 && this.score.bpm <= 95 && Math.random() < 0.45) {
+        this.sereneUntil = now + 1_100 + Math.random() * 700;
+      }
+    }
   }
 
   private update(now: number): void {
     const dt = clamp((now - this.lastFrameMs) / 1_000, 0.001, 0.05);
     this.lastFrameMs = now;
+    this.frameNow = now;
+    const breath = Math.sin(now * 0.0022) * 1.7;
 
-    this.flippingPage = now - this.pageLastMoveAt < PAGE_TURN_DURATION_MS;
-    const rawProgress = this.flippingPage
-      ? clamp((now - this.pageLastMoveAt) / PAGE_TURN_DURATION_MS, 0, 1)
-      : 0;
-    // Smooth ease-in-out one-way progression (0 -> 1, never reverses).
-    this.pageTurnProgress = this.flippingPage
-      ? rawProgress * rawProgress * (3 - 2 * rawProgress)
-      : 0;
+    this.recomputePageTurn(now);
+    const snapshot = this.snapshotProvider();
+    this.snapshot = snapshot;
+    this.settling = snapshot.settling;
+    this.settleProgress = snapshot.settleProgress;
+    const wasSettling = this.wasSettling;
+
+    if (this.settling && !wasSettling) {
+      this.tieSwing.kick(1.5);
+      this.squash.kick(-0.95);
+      this.tailFlick.kick(1.05);
+      this.clipSparked = false;
+    }
+    if (this.settling && this.settleProgress > 0.44 && !this.clipSparked) {
+      this.tieGlintStartAt = now;
+      const neck = spinePoint(0.38, breath, this.spineOptions());
+      this.spawnSparkle(neck.x, neck.y + 34, now, 0.55, 'glint');
+      this.spawnSparkle(neck.x + 6, neck.y + 30, now, 0.45, 'glint');
+      this.clipSparked = true;
+    }
+    if (!this.settling) this.clipSparked = false;
+    if (!this.settling && wasSettling) {
+      this.leftPaw.targetX = REST_LEFT_X;
+      this.leftPaw.targetY = REST_PAW_Y;
+    }
+    this.wasSettling = this.settling;
+
+    const playing = snapshot.state === 'playing';
+    this.musicalImmersion += ((playing ? 1 : 0) - this.musicalImmersion) * dt * 1.8;
+    this.updateNaturalBehavior(now, playing);
+
+    const bar = Math.floor(snapshot.currentBeat / Math.max(0.5, snapshot.score.barBeats));
+    const span = pageSpanBars(snapshot.score.bpm, snapshot.score.barBeats);
+    const pattingTie = now - this.tiePatStartAt < MANUAL_TIE_DURATION_MS;
+    const tieProgress = this.settling
+      ? this.settleProgress
+      : pattingTie
+        ? clamp((now - this.tiePatStartAt) / MANUAL_TIE_DURATION_MS, 0, 1)
+        : -1;
+    const doingTieGesture = tieProgress >= 0;
+
+    if (snapshot.state === 'idle') {
+      if (this.prevState !== 'idle') {
+        this.pageIndex = 0;
+        this.nextTurnBar = -1;
+      }
+    } else if (playing) {
+      const wrapped = this.prevBar >= 0 && bar < this.prevBar - 1;
+      if (this.nextTurnBar < 0 || wrapped || this.deferAutoTurn) {
+        this.nextTurnBar = bar + span;
+        this.deferAutoTurn = false;
+      }
+      const busy = this.flippingPage || doingTieGesture;
+      if (shouldAutoTurnPage({ playing: true, barIndex: bar, nextBar: this.nextTurnBar, busy })) {
+        if (this.startPageTurn(now, 'auto')) this.recomputePageTurn(now);
+        this.nextTurnBar = bar + span;
+      }
+      if (
+        this.prevBar >= 0 &&
+        bar !== this.prevBar &&
+        !doingTieGesture &&
+        !this.flippingPage &&
+        now - this.lastNodAt > 1_500
+      ) {
+        this.headTilt.kick(bar % 2 === 0 ? 0.28 : -0.22);
+        this.bounce.kick(-0.24);
+        this.lastNodAt = now;
+      }
+      if (snapshot.isFinalBar && !this.flippingPage && now - this.lastNodAt > 900) {
+        this.headTilt.kick(0.24);
+        this.lastNodAt = now;
+      }
+    }
+    this.prevBar = playing ? bar : -1;
+    this.prevState = snapshot.state;
+
     const pageProgress = this.pageTurnProgress;
-    const pattingTie = now < this.tiePatUntil;
-    const lookingAtCursor = now - this.cursorLastMoveAt < 6_000;
-    const pageLean = this.flippingPage ? Math.sin(pageProgress * Math.PI) * 0.24 : 0;
-    this.sway.step(pageLean + (pattingTie ? -0.14 : 0) + Math.sin(now * 0.0016) * 0.025, dt);
+    const petting = now < this.petUntil;
+    const lookingAtCursor = now - this.cursorLastMoveAt < (playing || doingTieGesture ? 2_200 : 6_000);
+    const anticipatingPage =
+      playing &&
+      this.nextTurnBar > 0 &&
+      bar >= this.nextTurnBar - 1 &&
+      !this.flippingPage &&
+      !doingTieGesture;
+    this.reading =
+      (playing || anticipatingPage) &&
+      !lookingAtCursor &&
+      !this.flippingPage &&
+      !doingTieGesture &&
+      !petting;
+
+    const pageLean = this.flippingPage ? Math.sin(pageProgress * Math.PI) * 0.22 : 0;
+    const scan = Math.sin(now * 0.00115);
+    const tieLean = doingTieGesture
+      ? Math.sin(tieProgress * Math.PI) * 0.08
+      : 0;
+    const petLean = petting ? this.petSide * 0.1 : 0;
+    const handBias =
+      playing && !this.flippingPage && !doingTieGesture
+        ? clamp(((this.leftPaw.targetX + this.rightPaw.targetX) * 0.5 - PIANO.centerX) / 340, -0.26, 0.26)
+        : 0;
+
+    this.sway.step(
+      pageLean + tieLean + petLean + handBias + Math.sin(now * 0.0016) * 0.025,
+      dt,
+    );
     this.bounce.step(0, dt);
-    this.squash.step(0, dt);
-    this.headTilt.step(pageLean * 0.22 + (pattingTie ? -0.07 : 0) + Math.sin(now * 0.0009) * 0.025, dt);
+    this.squash.step(doingTieGesture && tieProgress < 0.72 ? -0.18 : 0, dt);
+    this.headTilt.step(
+      pageLean * 0.22 +
+        (doingTieGesture ? -0.05 * Math.sin(tieProgress * Math.PI) : 0) +
+        (petting ? this.petSide * -0.14 : 0) +
+        (this.reading ? scan * 0.065 : 0) +
+        Math.sin(now * 0.0009) * 0.025,
+      dt,
+    );
+
     const gazeTargetX = this.flippingPage
-      ? 0.22 - pageProgress * 0.42
-      : pattingTie
-        ? -0.08
-        : lookingAtCursor ? (this.cursorX - 0.5) * 1.5 : 0;
+      ? 0.26 - pageProgress * 0.48
+      : doingTieGesture
+        ? -0.06
+        : lookingAtCursor
+          ? (this.cursorX - 0.5) * 1.5
+          : this.reading
+            ? scan * 0.22
+            : 0;
     const gazeTargetY = this.flippingPage
-      ? 0.44
-      : pattingTie
-        ? 0.46
-        : lookingAtCursor ? (this.cursorY - 0.5) * 1.1 : 0.1;
+      ? 0.48
+      : doingTieGesture
+        ? 0.58
+        : lookingAtCursor
+          ? (this.cursorY - 0.5) * 1.1
+          : this.reading
+            ? (anticipatingPage ? 0.52 : 0.44)
+            : 0.1;
+
     this.gazeX.step(gazeTargetX, dt);
     this.gazeY.step(gazeTargetY, dt);
     this.tieSwing.step(0, dt);
+    this.tailFlick.step(0, dt);
+    this.ribbonSwing.step(Math.sin(now * 0.0018) * 0.25, dt);
+    this.leftEarTwitch.step(0, dt);
+    this.rightEarTwitch.step(0, dt);
     this.typingEnergy = Math.max(0, this.typingEnergy - dt * 1.35);
 
     for (let i = this.pendingNotes.length - 1; i >= 0; i--) {
@@ -316,27 +810,75 @@ export class PianoCatCanvas {
       }
     }
 
+    // Right paw (viewer's right = bass / page turner)
     if (!this.flippingPage) {
-      this.rightPaw.targetY = clamp(this.rightPaw.targetY, PIANO.keyY - 15, PIANO.keyY + 8);
-      if (this.rightPaw.glow <= 0.01 && this.typingEnergy < 0.04) {
-        this.rightPaw.targetX += (REST_RIGHT_X - this.rightPaw.targetX) * dt * 2.2;
+      if (doingTieGesture && tieProgress > 0.72) {
+        // Synchronized two-paw upbeat breath right before beat 0
+        const breathLift = Math.sin(((tieProgress - 0.72) / 0.28) * Math.PI) * 12;
+        this.rightPaw.targetX = REST_RIGHT_X;
+        this.rightPaw.targetY = REST_PAW_Y - breathLift;
+      } else if (snapshot.isFinalBar && this.typingEnergy < 0.25) {
+        this.rightPaw.targetY = REST_PAW_Y - 7;
+      } else {
+        this.rightPaw.targetY = clamp(this.rightPaw.targetY, PIANO.keyY - 15, PIANO.keyY + 8);
+        if (this.rightPaw.glow <= 0.01 && this.typingEnergy < 0.04) {
+          this.rightPaw.targetX += (REST_RIGHT_X - this.rightPaw.targetX) * dt * 2.2;
+          this.rightPaw.targetY += (REST_PAW_Y - this.rightPaw.targetY) * dt * 2.2;
+        }
+      }
+      this.rightPaw.poseBlend += (0 - this.rightPaw.poseBlend) * dt * 10;
+    } else {
+      const proj = projectTurningPage(pageProgress);
+      const escortEnd = 0.56;
+      const escortX = Math.max(BOOK.x + BOOK.w * 0.5 + 4, proj.quad.outerTop.x);
+      const escortY = proj.quad.outerTop.y + 4;
+      if (pageProgress < escortEnd) {
+        this.rightPaw.targetX = escortX;
+        this.rightPaw.targetY = escortY;
+        this.rightPaw.poseBlend += (1 - this.rightPaw.poseBlend) * dt * 12;
+      } else {
+        const releaseT = smoothstep((pageProgress - escortEnd) / (1 - escortEnd));
+        this.rightPaw.targetX = lerp(escortX, REST_RIGHT_X, releaseT);
+        this.rightPaw.targetY = lerp(escortY, REST_PAW_Y, releaseT);
+        this.rightPaw.poseBlend += ((1 - releaseT) - this.rightPaw.poseBlend) * dt * 10;
+      }
+    }
+
+    // Left paw (viewer's left = treble / tie straightener)
+    if (doingTieGesture) {
+      const neck = spinePoint(0.38, breath, this.spineOptions());
+      const knotX = neck.x - 5;
+      const knotY = neck.y + 11;
+      if (tieProgress < 0.26) {
+        const u = smoothstep(tieProgress / 0.26);
+        this.leftPaw.targetX = lerp(REST_LEFT_X, knotX, u);
+        this.leftPaw.targetY = lerp(REST_PAW_Y, knotY, u);
+        this.leftPaw.poseBlend += (u - this.leftPaw.poseBlend) * dt * 14;
+      } else if (tieProgress < 0.58) {
+        const u = (tieProgress - 0.26) / 0.32;
+        const wiggle = Math.sin(u * Math.PI * 2.5) * 3.8 * (1 - u * 0.6);
+        this.leftPaw.targetX = knotX + 2 + wiggle;
+        this.leftPaw.targetY = knotY + smoothstep(u) * 24;
+        this.leftPaw.poseBlend += (1 - this.leftPaw.poseBlend) * dt * 14;
+      } else if (tieProgress < 0.76) {
+        this.leftPaw.targetX = knotX + 2;
+        this.leftPaw.targetY = knotY + 24;
+        this.leftPaw.poseBlend += (1 - this.leftPaw.poseBlend) * dt * 12;
+      } else {
+        const u = smoothstep((tieProgress - 0.76) / 0.24);
+        const breathLift = Math.sin(u * Math.PI) * 12;
+        this.leftPaw.targetX = lerp(knotX + 2, REST_LEFT_X, u);
+        this.leftPaw.targetY = lerp(knotY + 24, REST_PAW_Y - breathLift, u);
+        this.leftPaw.poseBlend += ((1 - u) - this.leftPaw.poseBlend) * dt * 12;
       }
     } else {
-      const arcX = BOOK.x + BOOK.w - 22 - pageProgress * (BOOK.w * 0.62);
-      const arcY = BOOK.y + 8 - Math.sin(pageProgress * Math.PI) * 26;
-      this.rightPaw.targetX = arcX;
-      this.rightPaw.targetY = arcY;
-    }
-    if (pattingTie) {
-      const breath = Math.sin(now * 0.0022) * 1.7;
-      const neck = spinePoint(0.42, breath, this.spineOptions(breath));
-      const patBob = Math.sin(((this.tiePatUntil - now) / 680) * Math.PI * 2) * 4;
-      this.leftPaw.targetX = neck.x - 4;
-      this.leftPaw.targetY = neck.y + 32 + patBob;
-      this.leftPaw.glow = 0.85;
-    } else if (this.typingEnergy < 0.04) {
-      this.leftPaw.targetX += (REST_LEFT_X - this.leftPaw.targetX) * dt * 2.2;
-      this.leftPaw.targetY += (REST_PAW_Y - this.leftPaw.targetY) * dt * 2.2;
+      if (snapshot.isFinalBar && this.typingEnergy < 0.25) {
+        this.leftPaw.targetY = REST_PAW_Y - 7;
+      } else if (this.typingEnergy < 0.04) {
+        this.leftPaw.targetX += (REST_LEFT_X - this.leftPaw.targetX) * dt * 2.2;
+        this.leftPaw.targetY += (REST_PAW_Y - this.leftPaw.targetY) * dt * 2.2;
+      }
+      this.leftPaw.poseBlend += (0 - this.leftPaw.poseBlend) * dt * 10;
     }
 
     for (const paw of [this.leftPaw, this.rightPaw]) {
@@ -348,7 +890,13 @@ export class PianoCatCanvas {
     for (const [midi, press] of this.keyPresses) {
       if (press.until < now) this.keyPresses.delete(midi);
     }
-    this.bubbles = this.bubbles.filter((bubble) => now - bubble.createdAt < bubble.lifetime);
+    this.dancingNotes = this.dancingNotes.filter((n) => now - n.createdAt < n.lifetime);
+    for (const note of this.dancingNotes) {
+      note.x += note.vx * dt * 60;
+      note.y += note.vy * dt * 60;
+      note.vx *= Math.pow(0.965, dt * 60);
+      note.vy = Math.min(-0.32, note.vy + dt * 2.25);
+    }
     this.sparkles = this.sparkles.filter((sparkle) => now - sparkle.createdAt < sparkle.lifetime);
     for (const sparkle of this.sparkles) {
       const t = (now - sparkle.createdAt) / sparkle.lifetime;
@@ -382,17 +930,16 @@ export class PianoCatCanvas {
       );
     }
 
-    const snapshot = this.snapshotProvider();
+    const snapshot = this.snapshot ?? this.snapshotProvider();
     if (!this.petMode) {
       this.drawBackground(ctx, now);
       this.drawScorePanel(ctx, snapshot);
     }
     this.drawCat(ctx, now);
     this.drawPiano(ctx, now);
-    this.drawMusicBook(ctx, snapshot);
+    this.drawMusicBook(ctx, snapshot, now);
     this.drawArms(ctx, now);
-    this.drawPageTurn(ctx, now);
-    this.drawBubbles(ctx, now);
+    this.drawDancingNotes(ctx, now);
     this.drawSparkles(ctx, now);
   }
 
@@ -516,11 +1063,9 @@ export class PianoCatCanvas {
     ctx.restore();
   }
 
-  private drawMusicBook(ctx: CanvasRenderingContext2D, _snapshot: PlaybackSnapshot): void {
+  private drawMusicBook(ctx: CanvasRenderingContext2D, snapshot: PlaybackSnapshot, now: number): void {
     const { x, y, w, h } = BOOK;
     const centerX = x + w * 0.5;
-    // Standing upright on the piano's lower ledge, tilted slightly toward the viewer
-    // so the cat reads the open V-shaped pages while the audience sees the angled back.
     const topFlare = 7;
     const vDrop = 6;
     const topL = x - topFlare;
@@ -532,9 +1077,15 @@ export class PianoCatCanvas {
     const outerTopY = y;
     const outerBotY = y + h - 4;
 
+    const span = pageSpanBars(snapshot.score.bpm, snapshot.score.barBeats);
+    const totalPages = Math.max(2, Math.ceil(snapshot.score.totalBeats / (snapshot.score.barBeats * span)));
+    const stackRatio = clamp((this.pageIndex % totalPages) / Math.max(1, totalPages - 1), 0, 1);
+    const leftStackH = lerp(5, 10, stackRatio);
+    const rightStackH = lerp(10, 5, stackRatio);
+
     ctx.save();
 
-    // Music stand bracket & ebony shelf supporting the upright book from below.
+    // 1. Ebony music stand bracket & shelf supporting the book from below
     ctx.fillStyle = '#141418';
     roundRect(ctx, x - 14, y + h - 2, w + 28, 10, 4);
     ctx.fill();
@@ -545,71 +1096,139 @@ export class PianoCatCanvas {
     ctx.lineTo(x + w + 8, y + h + 3);
     ctx.stroke();
 
-    // Thick cream sheet-music page stacks rising above the upright cover (facing cat).
+    // 2. Stationary cream paper stacks with subtle open-book top bow & spine gutter
+    const leftTopX = topL + 4;
+    const leftTopY = outerTopY - leftStackH;
+    const rightTopX = topR - 4;
+    const rightTopY = outerTopY - rightStackH;
+    const stackSpineY = spineTopY - 5;
+
     ctx.fillStyle = '#fbf4e4';
     ctx.beginPath();
-    ctx.moveTo(topL + 4, outerTopY - 7);
-    ctx.lineTo(centerX, spineTopY - 5);
-    ctx.lineTo(topR - 4, outerTopY - 7);
+    ctx.moveTo(leftTopX, leftTopY);
+    ctx.quadraticCurveTo(lerp(leftTopX, centerX, 0.5), lerp(leftTopY, stackSpineY, 0.5) - 2.2, centerX, stackSpineY);
+    ctx.quadraticCurveTo(lerp(centerX, rightTopX, 0.5), lerp(stackSpineY, rightTopY, 0.5) - 2.2, rightTopX, rightTopY);
     ctx.lineTo(botR - 4, outerBotY);
     ctx.lineTo(centerX, spineBotY);
     ctx.lineTo(botL + 4, outerBotY);
     ctx.closePath();
     ctx.fill();
 
-    // Subtle page-edge lines showing paper thickness.
-    ctx.strokeStyle = 'rgba(186, 166, 132, 0.55)';
-    ctx.lineWidth = 0.8;
+    // Fine layered paper thickness striations & subtle central spine gutter shadow
+    ctx.strokeStyle = 'rgba(182, 158, 120, 0.55)';
+    ctx.lineWidth = 0.75;
+    for (let layer = 1; layer <= 2; layer++) {
+      const drop = layer * 2.3;
+      ctx.beginPath();
+      ctx.moveTo(leftTopX + 1, leftTopY + drop);
+      ctx.quadraticCurveTo(lerp(leftTopX, centerX, 0.5), lerp(leftTopY, stackSpineY, 0.5) - 2 + drop * 0.85, centerX, stackSpineY + drop * 0.7);
+      ctx.quadraticCurveTo(lerp(centerX, rightTopX, 0.5), lerp(stackSpineY, rightTopY, 0.5) - 2 + drop * 0.85, rightTopX - 1, rightTopY + drop);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(148, 122, 86, 0.35)';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(topL + 6, outerTopY - 4);
-    ctx.lineTo(centerX, spineTopY - 2);
-    ctx.lineTo(topR - 6, outerTopY - 4);
+    ctx.moveTo(centerX, stackSpineY);
+    ctx.lineTo(centerX, spineTopY + 4);
     ctx.stroke();
 
-    // Turning page (0 -> 1) is drawn BEHIND the hardcover back so the cover
-    // naturally occludes the lower portion while the arched top peeks above it.
-    if (this.flippingPage && this.pageTurnProgress > 0.01 && this.pageTurnProgress < 0.99) {
-      const flip = this.pageTurnProgress;
-      const arch = Math.sin(flip * Math.PI);
-      const lift = arch * 28;
-      const span = w * 0.43;
-      const outerX = centerX + Math.cos(flip * Math.PI) * span;
-      const outerTopPageY = outerTopY - 8 - lift;
-
-      const pageGrad = ctx.createLinearGradient(outerX, outerTopPageY, centerX, spineTopY + 18);
-      pageGrad.addColorStop(0, '#fffef9');
-      pageGrad.addColorStop(1, '#e5d5b6');
+    // 3. Spine-hinged 3D turning page drawn BEHIND the hardcover wings so the cover
+    // naturally occludes its lower portion while the upper sheet emerges in true perspective!
+    const p = this.pageTurnProgress;
+    if (this.flippingPage && p > 0.02 && p < 0.98) {
+      const proj = projectTurningPage(p);
+      const { quad } = proj;
+      const traceSheet = () => {
+        ctx.beginPath();
+        ctx.moveTo(quad.spineBot.x, quad.spineBot.y);
+        ctx.lineTo(quad.spineTop.x, quad.spineTop.y);
+        ctx.quadraticCurveTo(proj.ctrlTopX, proj.ctrlTopY, quad.outerTop.x, quad.outerTop.y);
+        ctx.quadraticCurveTo(proj.ctrlOuterX, proj.ctrlOuterY, quad.outerBot.x, quad.outerBot.y);
+        ctx.lineTo(quad.spineBot.x, quad.spineBot.y);
+        ctx.closePath();
+      };
 
       ctx.save();
-      ctx.shadowColor = 'rgba(55, 36, 18, 0.28)';
-      ctx.shadowBlur = 9;
-      ctx.fillStyle = pageGrad;
+      // Cast shadow onto the stationary stack underneath
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.24, proj.sinPhi * 0.24);
+      ctx.fillStyle = '#3a2815';
       ctx.beginPath();
-      ctx.moveTo(centerX, spineTopY + 12);
-      ctx.lineTo(centerX, spineTopY - 3);
-      ctx.quadraticCurveTo((centerX + outerX) * 0.5, outerTopPageY - 9, outerX, outerTopPageY);
-      ctx.quadraticCurveTo(
-        outerX + (flip < 0.5 ? 5 : -5),
-        (outerTopPageY + spineTopY + 14) * 0.5,
-        outerX * 0.88 + centerX * 0.12,
-        spineTopY + 14,
-      );
+      ctx.moveTo(quad.spineTop.x, quad.spineTop.y);
+      ctx.lineTo(quad.outerTop.x, quad.outerTop.y + 4);
+      ctx.lineTo(quad.outerBot.x, quad.outerBot.y);
+      ctx.lineTo(quad.spineBot.x, quad.spineBot.y);
       ctx.closePath();
       ctx.fill();
-      ctx.strokeStyle = 'rgba(182, 145, 76, 0.65)';
-      ctx.lineWidth = 1;
+      ctx.restore();
+
+      ctx.shadowColor = 'rgba(34, 22, 10, 0.24)';
+      ctx.shadowBlur = 9;
+      ctx.shadowOffsetY = 3;
+      const grad = ctx.createLinearGradient(quad.spineTop.x, quad.spineTop.y, quad.outerTop.x, quad.outerBot.y);
+      if (proj.cosPhi >= 0) {
+        grad.addColorStop(0, '#f3e5c9');
+        grad.addColorStop(0.55, '#fffdf6');
+        grad.addColorStop(1, '#eee0c2');
+      } else {
+        grad.addColorStop(0, '#fffdf6');
+        grad.addColorStop(0.6, '#f6ead2');
+        grad.addColorStop(1, '#e7d4b1');
+      }
+      ctx.fillStyle = grad;
+      traceSheet();
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
+      if (Math.abs(proj.cosPhi) > 0.16) {
+        ctx.save();
+        traceSheet();
+        ctx.clip();
+        const pageNotes = samplePageMelody(
+          snapshot.score.notes,
+          snapshot.score.totalBeats,
+          snapshot.score.barBeats,
+          snapshot.currentBeat,
+          span,
+          9,
+        );
+        drawProjectedPageStaff(ctx, quad, pageNotes, snapshot.score.accidentalStyle);
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = 'rgba(138, 105, 58, 0.72)';
+      ctx.lineWidth = 1.05;
+      traceSheet();
       ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 252, 240, 0.86)';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(quad.spineTop.x, quad.spineTop.y);
+      ctx.quadraticCurveTo(proj.ctrlTopX, proj.ctrlTopY, quad.outerTop.x, quad.outerTop.y);
+      ctx.stroke();
+
+      if (proj.sinPhi > 0.35) {
+        ctx.globalAlpha = proj.sinPhi * 0.42;
+        ctx.strokeStyle = 'rgba(218, 178, 96, 0.85)';
+        ctx.lineWidth = 1.0;
+        const gleam = Math.sin(now * 0.01) * 1.1;
+        ctx.beginPath();
+        ctx.arc(quad.outerTop.x + proj.cosPhi * 2, quad.outerTop.y - 4 + gleam, 5.5, -Math.PI * 0.88, -Math.PI * 0.18);
+        ctx.stroke();
+      }
       ctx.restore();
     }
 
-    // Left & right angled hardcover wings forming a 3D standing V-spine from behind.
+    // 4. Angled espresso-leather hardcover wings IN FRONT of the turning sheet base
     ctx.shadowColor = 'rgba(14, 10, 8, 0.45)';
     ctx.shadowBlur = 12;
     ctx.shadowOffsetY = 5;
 
     const leftCover = ctx.createLinearGradient(topL, outerTopY, centerX, spineBotY);
     leftCover.addColorStop(0, '#3a2b27');
-    leftCover.addColorStop(1, '#281d1a');
+    leftCover.addColorStop(1, '#261b18');
     ctx.fillStyle = leftCover;
     ctx.beginPath();
     ctx.moveTo(topL, outerTopY);
@@ -621,7 +1240,7 @@ export class PianoCatCanvas {
 
     const rightCover = ctx.createLinearGradient(centerX, spineTopY, topR, outerBotY);
     rightCover.addColorStop(0, '#4a3731');
-    rightCover.addColorStop(1, '#2d211d');
+    rightCover.addColorStop(1, '#2c201c');
     ctx.fillStyle = rightCover;
     ctx.beginPath();
     ctx.moveTo(centerX, spineTopY);
@@ -633,7 +1252,7 @@ export class PianoCatCanvas {
     ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
 
-    // Gold spine crease & cover trim.
+    // Gold spine crease & cover trim
     ctx.strokeStyle = 'rgba(218, 180, 108, 0.58)';
     ctx.lineWidth = 1.1;
     ctx.beginPath();
@@ -644,14 +1263,109 @@ export class PianoCatCanvas {
     ctx.lineTo(centerX, spineBotY);
     ctx.stroke();
 
-    ctx.fillStyle = 'rgba(222, 186, 114, 0.55)';
+    // Raised gold-foil spine binding bands
+    ctx.strokeStyle = 'rgba(224, 186, 110, 0.52)';
+    ctx.lineWidth = 1.25;
+    for (const frac of [0.44, 0.62, 0.80] as const) {
+      const by = y + h * frac;
+      ctx.beginPath();
+      ctx.moveTo(centerX - 4.5, by);
+      ctx.lineTo(centerX + 4.5, by);
+      ctx.stroke();
+    }
+
+    // Subtle gilded corner flourishes on both angled hardcover wings
+    ctx.strokeStyle = 'rgba(220, 182, 108, 0.34)';
+    ctx.lineWidth = 0.85;
+    // Left cover corner brackets
+    ctx.beginPath();
+    ctx.moveTo(topL + 8, outerTopY + 12);
+    ctx.lineTo(topL + 7, outerTopY + 5);
+    ctx.lineTo(topL + 16, outerTopY + 5.5);
+    ctx.moveTo(botL + 9, outerBotY - 12);
+    ctx.lineTo(botL + 8, outerBotY - 5);
+    ctx.lineTo(botL + 17, outerBotY - 4.5);
+    // Right cover corner brackets
+    ctx.moveTo(topR - 8, outerTopY + 12);
+    ctx.lineTo(topR - 7, outerTopY + 5);
+    ctx.lineTo(topR - 16, outerTopY + 5.5);
+    ctx.moveTo(botR - 9, outerBotY - 12);
+    ctx.lineTo(botR - 8, outerBotY - 5);
+    ctx.lineTo(botR - 17, outerBotY - 4.5);
+    ctx.stroke();
+
+    // Left cover wing: delicate gold-foil filigree oval with miniature ♫
+    const leftWingX = centerX - w * 0.255;
+    const wingY = y + h * 0.52;
+    ctx.save();
+    ctx.translate(leftWingX, wingY);
+    ctx.rotate(0.04);
+    ctx.strokeStyle = 'rgba(226, 188, 112, 0.42)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 15, 11, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(232, 196, 122, 0.62)';
     ctx.textAlign = 'center';
-    ctx.font = '600 8.5px Georgia, serif';
-    ctx.fillText('♪  SCORE  ♪', centerX, y + h * 0.62);
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 10.5px Georgia, serif';
+    ctx.fillText('♫', 0, 0.5);
+    ctx.restore();
+
+    // Right cover wing: gold-foil embossed cat-crest + OPUS typography
+    const rightWingX = centerX + w * 0.255;
+    ctx.save();
+    ctx.translate(rightWingX, wingY - 4);
+    ctx.rotate(-0.04);
+    // Cute embossed gold cat silhouette crest
+    ctx.fillStyle = 'rgba(232, 196, 122, 0.78)';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 8.5, 6.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Pointed cat ears on crest
+    ctx.beginPath();
+    ctx.moveTo(-7.2, -2);
+    ctx.lineTo(-6.2, -9.5);
+    ctx.lineTo(-1.8, -4.5);
+    ctx.moveTo(7.2, -2);
+    ctx.lineTo(6.2, -9.5);
+    ctx.lineTo(1.8, -4.5);
+    ctx.fill();
+    // Tiny dark cutout ♪ inside the gold crest
+    ctx.fillStyle = '#382924';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 8.5px Georgia, serif';
+    ctx.fillText('♪', 0, 1.4);
+    // Gold-foil cover title below crest
+    ctx.fillStyle = 'rgba(232, 196, 122, 0.72)';
+    ctx.font = '600 6.5px Georgia, serif';
+    ctx.fillText('O P U S', 0, 15);
+    ctx.restore();
+
+    // 5. Center-spine crimson silk bookmark ribbon draped cleanly from the top spine
+    // above the embossed title — never piercing the shelf or hanging past the piano.
+    const sway = this.ribbonSwing.x * 3.8;
+    const ribTopY = spineTopY - 2;
+    const ribLen = 25;
+    ctx.fillStyle = '#9d2030';
+    ctx.beginPath();
+    ctx.moveTo(centerX - 2.4, ribTopY);
+    ctx.lineTo(centerX + 2.4, ribTopY);
+    ctx.quadraticCurveTo(centerX + 2.8 + sway * 0.5, ribTopY + ribLen * 0.5, centerX + 2.6 + sway, ribTopY + ribLen);
+    ctx.lineTo(centerX + sway * 0.9, ribTopY + ribLen - 4.0);
+    ctx.lineTo(centerX - 2.6 + sway, ribTopY + ribLen);
+    ctx.quadraticCurveTo(centerX - 2.8 + sway * 0.5, ribTopY + ribLen * 0.5, centerX - 2.4, ribTopY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(228, 190, 110, 0.65)';
+    ctx.lineWidth = 0.65;
+    ctx.stroke();
+
     ctx.restore();
   }
 
-  private spineOptions(breath: number): SpineOptions {
+  private spineOptions(): SpineOptions {
     return {
       centerX: CAT.centerX,
       topY: CAT.topY,
@@ -666,7 +1380,7 @@ export class PianoCatCanvas {
 
   private drawCat(ctx: CanvasRenderingContext2D, now: number): void {
     const breath = Math.sin(now * 0.0022) * 1.7;
-    const options = this.spineOptions(breath);
+    const options = this.spineOptions();
     const head = spinePoint(0.24, breath, options);
     const tilt = this.headTilt.x;
     const leftPts: Vec2[] = [];
@@ -676,47 +1390,31 @@ export class PianoCatCanvas {
     for (const slice of BODY_SLICES) {
       const sp = spinePoint(slice.t, breath, options);
       const hw = slice.hw * (slice.t > 0.45 ? bellySwell : 1);
-      if (slice.t <= 0.38) {
-        const tiltW = slice.t <= 0.30 ? 1 : (0.42 - slice.t) / 0.12;
-        const ang = tilt * tiltW;
-        const cosA = Math.cos(ang);
-        const sinA = Math.sin(ang);
-        const relY = sp.y - head.y;
-        const lx0 = -hw;
-        const rx0 = hw;
-        leftPts.push({
-          x: head.x + lx0 * cosA - relY * sinA,
-          y: head.y + lx0 * sinA + relY * cosA,
-        });
-        rightPts.push({
-          x: head.x + rx0 * cosA - relY * sinA,
-          y: head.y + rx0 * sinA + relY * cosA,
-        });
-      } else {
-        leftPts.push({ x: sp.x - hw, y: sp.y });
-        rightPts.push({ x: sp.x + hw, y: sp.y });
-      }
+      leftPts.push({ x: sp.x - hw, y: sp.y });
+      rightPts.push({ x: sp.x + hw, y: sp.y });
     }
 
-    const crownRelY = spinePoint(0.11, breath, options).y - head.y;
-    const crown = {
-      x: head.x - crownRelY * Math.sin(tilt),
-      y: head.y + crownRelY * Math.cos(tilt),
-    };
+    const neckTop = spinePoint(0.33, breath, options);
     const base = spinePoint(1, breath, options);
 
-    // Draw the fluffy pure-white tail BEHIND the tuxedo body so it emerges
-    // naturally from behind the cat's back with no cutout hole in the suit.
+    // Pure-white fluffy tail behind the tuxedo body with subtle porcelain rim
     const hip = spinePoint(0.82, breath, options);
     const tailWave = Math.sin(now * 0.0028) * (10 + this.typingEnergy * 8);
-    const tailTipX = hip.x + 86 + tailWave;
-    const tailTipY = hip.y - 98;
+    const flick = this.tailFlick.x * 16;
+    const tailTipX = hip.x + 86 + tailWave + flick;
+    const tailTipY = hip.y - 98 - Math.abs(flick) * 0.25;
     ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(202, 190, 174, 0.48)';
+    ctx.lineWidth = 19;
+    ctx.beginPath();
+    ctx.moveTo(hip.x + 38, hip.y - 4);
+    ctx.bezierCurveTo(hip.x + 112, hip.y - 4, hip.x + 124, hip.y - 74, tailTipX, tailTipY);
+    ctx.stroke();
     ctx.shadowColor = 'rgba(66, 50, 32, 0.14)';
     ctx.shadowBlur = 10;
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 17;
-    ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(hip.x + 38, hip.y - 4);
     ctx.bezierCurveTo(hip.x + 112, hip.y - 4, hip.x + 124, hip.y - 74, tailTipX, tailTipY);
@@ -730,16 +1428,16 @@ export class PianoCatCanvas {
     ctx.stroke();
     ctx.restore();
 
+    // Sleek slender-neck-to-tailored-shoulders torso & tuxedo
     ctx.save();
     ctx.shadowColor = 'rgba(66, 50, 32, 0.16)';
     ctx.shadowBlur = 14;
     ctx.shadowOffsetY = 6;
 
-    const traceBody = () => {
+    const traceTorso = () => {
       ctx.beginPath();
-      ctx.moveTo(leftPts[0]!.x + 12 * Math.cos(tilt) + 6 * Math.sin(tilt), leftPts[0]!.y + 12 * Math.sin(tilt) - 6 * Math.cos(tilt));
-      ctx.quadraticCurveTo(crown.x, crown.y - 8, rightPts[0]!.x - 12 * Math.cos(tilt) + 6 * Math.sin(tilt), rightPts[0]!.y - 12 * Math.sin(tilt) - 6 * Math.cos(tilt));
-      ctx.lineTo(rightPts[0]!.x, rightPts[0]!.y);
+      ctx.moveTo(leftPts[0]!.x, leftPts[0]!.y);
+      ctx.quadraticCurveTo(neckTop.x, neckTop.y - 5, rightPts[0]!.x, rightPts[0]!.y);
       for (let i = 0; i < rightPts.length - 1; i++) {
         const p0 = rightPts[i]!;
         const p1 = rightPts[i + 1]!;
@@ -758,23 +1456,18 @@ export class PianoCatCanvas {
       ctx.closePath();
     };
 
-    traceBody();
-    const fur = ctx.createRadialGradient(head.x, head.y - 6, 20, head.x, head.y + 38, 175);
-    fur.addColorStop(0, '#ffffff');
-    fur.addColorStop(0.80, '#fdfbf7');
-    fur.addColorStop(1, '#f6f1e8');
-    ctx.fillStyle = fur;
+    traceTorso();
+    ctx.fillStyle = '#fbf8f3';
     ctx.fill();
     ctx.shadowBlur = 0;
 
-    // Pure-white aristocrat cat wearing a tailored black evening tuxedo & crimson silk tie.
-    const neckPoint = spinePoint(0.41, breath, options);
+    // Tailored black evening tuxedo & crimson silk necktie
+    const neckPoint = spinePoint(0.38, breath, options);
     const chestPoint = spinePoint(0.66, breath, options);
     ctx.save();
-    traceBody();
+    traceTorso();
     ctx.clip();
 
-    // Full black tuxedo jacket wrapping shoulders & torso cleanly.
     const tuxGrad = ctx.createLinearGradient(neckPoint.x, neckPoint.y, base.x, base.y);
     tuxGrad.addColorStop(0, '#1e2129');
     tuxGrad.addColorStop(0.55, '#171920');
@@ -782,30 +1475,29 @@ export class PianoCatCanvas {
     ctx.fillStyle = tuxGrad;
     ctx.beginPath();
     ctx.moveTo(neckPoint.x - 75, neckPoint.y - 4);
-    ctx.quadraticCurveTo(neckPoint.x, neckPoint.y + 8, neckPoint.x + 75, neckPoint.y - 4);
+    ctx.quadraticCurveTo(neckPoint.x, neckPoint.y + 7, neckPoint.x + 75, neckPoint.y - 4);
     ctx.lineTo(base.x + 90, base.y + 10);
     ctx.lineTo(base.x - 90, base.y + 10);
     ctx.closePath();
     ctx.fill();
 
-    // Crisp white dress shirt V-front.
     const shirtGrad = ctx.createLinearGradient(neckPoint.x, neckPoint.y, chestPoint.x, chestPoint.y + 72);
     shirtGrad.addColorStop(0, '#ffffff');
     shirtGrad.addColorStop(1, '#eef1f6');
     ctx.fillStyle = shirtGrad;
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x - 22, neckPoint.y - 2);
-    ctx.lineTo(neckPoint.x + 22, neckPoint.y - 2);
-    ctx.lineTo(chestPoint.x + 12, chestPoint.y + 60);
-    ctx.quadraticCurveTo(chestPoint.x, chestPoint.y + 74, chestPoint.x - 12, chestPoint.y + 60);
+    ctx.moveTo(neckPoint.x - 19, neckPoint.y - 2);
+    ctx.lineTo(neckPoint.x + 19, neckPoint.y - 2);
+    ctx.lineTo(chestPoint.x + 11, chestPoint.y + 60);
+    ctx.quadraticCurveTo(chestPoint.x, chestPoint.y + 74, chestPoint.x - 11, chestPoint.y + 60);
     ctx.closePath();
     ctx.fill();
 
-    // Satin tuxedo lapels framing the shirt.
+    // Satin lapels framing the shirt cleanly
     ctx.fillStyle = '#2d323e';
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x - 36, neckPoint.y - 3);
-    ctx.lineTo(neckPoint.x - 16, neckPoint.y - 1);
+    ctx.moveTo(neckPoint.x - 34, neckPoint.y - 3);
+    ctx.lineTo(neckPoint.x - 15, neckPoint.y - 1);
     ctx.lineTo(chestPoint.x - 4, chestPoint.y + 62);
     ctx.lineTo(chestPoint.x - 30, chestPoint.y + 40);
     ctx.lineTo(chestPoint.x - 21, chestPoint.y + 22);
@@ -813,8 +1505,8 @@ export class PianoCatCanvas {
     ctx.closePath();
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x + 36, neckPoint.y - 3);
-    ctx.lineTo(neckPoint.x + 16, neckPoint.y - 1);
+    ctx.moveTo(neckPoint.x + 34, neckPoint.y - 3);
+    ctx.lineTo(neckPoint.x + 15, neckPoint.y - 1);
     ctx.lineTo(chestPoint.x + 4, chestPoint.y + 62);
     ctx.lineTo(chestPoint.x + 30, chestPoint.y + 40);
     ctx.lineTo(chestPoint.x + 21, chestPoint.y + 22);
@@ -822,36 +1514,35 @@ export class PianoCatCanvas {
     ctx.closePath();
     ctx.fill();
 
-    // Subtle satin lapel trim.
     ctx.strokeStyle = 'rgba(138, 150, 174, 0.45)';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x - 16, neckPoint.y);
+    ctx.moveTo(neckPoint.x - 15, neckPoint.y);
     ctx.lineTo(chestPoint.x - 4, chestPoint.y + 61);
-    ctx.moveTo(neckPoint.x + 16, neckPoint.y);
+    ctx.moveTo(neckPoint.x + 15, neckPoint.y);
     ctx.lineTo(chestPoint.x + 4, chestPoint.y + 61);
     ctx.stroke();
 
-    // Folded white dress-shirt collar wings under the chin.
+    // Folded collar wings hugging the slender neck
     ctx.fillStyle = '#ffffff';
     ctx.strokeStyle = '#d3d9e3';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x - 20, neckPoint.y - 2);
-    ctx.lineTo(neckPoint.x - 3, neckPoint.y + 3);
-    ctx.lineTo(neckPoint.x - 14, neckPoint.y + 14);
+    ctx.moveTo(neckPoint.x - 17, neckPoint.y - 2);
+    ctx.lineTo(neckPoint.x - 2, neckPoint.y + 3);
+    ctx.lineTo(neckPoint.x - 12, neckPoint.y + 13);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
     ctx.beginPath();
-    ctx.moveTo(neckPoint.x + 20, neckPoint.y - 2);
-    ctx.lineTo(neckPoint.x + 3, neckPoint.y + 3);
-    ctx.lineTo(neckPoint.x + 14, neckPoint.y + 14);
+    ctx.moveTo(neckPoint.x + 17, neckPoint.y - 2);
+    ctx.lineTo(neckPoint.x + 2, neckPoint.y + 3);
+    ctx.lineTo(neckPoint.x + 12, neckPoint.y + 13);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Pocket square accent on the left breast.
+    // Pocket square
     ctx.fillStyle = '#f8f9fc';
     ctx.beginPath();
     ctx.moveTo(chestPoint.x + 26, chestPoint.y + 18);
@@ -867,7 +1558,17 @@ export class PianoCatCanvas {
     ctx.lineTo(chestPoint.x + 43, chestPoint.y + 19);
     ctx.stroke();
 
-    // Royal crimson silk necktie with Windsor knot and gold tie bar.
+    // Cute miniature gold lapel pin on the left satin lapel
+    ctx.fillStyle = '#e5be64';
+    ctx.beginPath();
+    ctx.arc(chestPoint.x - 21, chestPoint.y + 14, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff5cf';
+    ctx.beginPath();
+    ctx.arc(chestPoint.x - 21.6, chestPoint.y + 13.4, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Royal crimson silk necktie + gold tie bar with specular glint sweep
     ctx.save();
     ctx.translate(neckPoint.x, neckPoint.y + 3);
     ctx.rotate(this.tieSwing.x * 0.042);
@@ -892,35 +1593,59 @@ export class PianoCatCanvas {
     ctx.lineTo(-7.5, 47);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 200, 206, 0.32)';
-    ctx.lineWidth = 1.1;
+
+    const pattingTie = now - this.tiePatStartAt < MANUAL_TIE_DURATION_MS;
+    const sheen = this.settling
+      ? 0.28 + this.settleProgress * 0.5
+      : pattingTie
+        ? 0.55
+        : 0.22 + Math.sin(this.frameNow * 0.0022) * 0.08;
+    ctx.strokeStyle = `rgba(255, 214, 218, ${sheen.toFixed(3)})`;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(-1.5, 16);
-    ctx.lineTo(-2.5, 45);
+    ctx.moveTo(-1.6, 16);
+    ctx.lineTo(-2.6, 45);
     ctx.stroke();
+
     // Gold tie clip
     ctx.fillStyle = '#e1bc62';
     roundRect(ctx, -6, 29, 12, 2.6, 1.2);
     ctx.fill();
+
+    const glintT = (now - this.tieGlintStartAt) / 420;
+    if (glintT >= 0 && glintT <= 1) {
+      ctx.save();
+      roundRect(ctx, -6, 29, 12, 2.6, 1.2);
+      ctx.clip();
+      const gx = lerp(-9, 9, glintT);
+      ctx.fillStyle = 'rgba(255, 252, 224, 0.92)';
+      ctx.beginPath();
+      ctx.moveTo(gx - 2, 28);
+      ctx.lineTo(gx + 2, 28);
+      ctx.lineTo(gx, 32.5);
+      ctx.lineTo(gx - 4, 32.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
     ctx.restore();
     ctx.restore();
 
-    // Plush round pure-white head, ears, and noble face.
+    // Sculpted, cute pure-white plush cat head sitting naturally above the slender neck
     ctx.save();
     ctx.translate(head.x, head.y);
     ctx.rotate(tilt);
 
-    // Soft pure-white muzzle & cheek glow without creating hard edges.
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.ellipse(0, 16, 36, 17, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Perky fluffy white ears with soft rose-pink interiors & white ear tufts.
     for (const side of [-1, 1] as const) {
+      const earOffset = side === -1 ? this.leftEarTwitch.x * 0.22 : this.rightEarTwitch.x * 0.22;
       ctx.save();
-      ctx.translate(side * 36, -30);
-      ctx.rotate(side * 0.14);
+      ctx.translate(side * 34, -29);
+      ctx.rotate(side * 0.15 + earOffset);
+      ctx.shadowColor = 'rgba(66, 50, 32, 0.12)';
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 3;
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
       ctx.moveTo(side * 20, 22);
@@ -928,6 +1653,11 @@ export class PianoCatCanvas {
       ctx.bezierCurveTo(side * -9, -20, side * -18, -7, side * -22, 10);
       ctx.closePath();
       ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.strokeStyle = 'rgba(202, 190, 174, 0.48)';
+      ctx.lineWidth = 1.05;
+      ctx.stroke();
       ctx.fillStyle = '#f6c5cd';
       ctx.beginPath();
       ctx.moveTo(side * 12, 12);
@@ -935,7 +1665,6 @@ export class PianoCatCanvas {
       ctx.bezierCurveTo(side * -5, -10, side * -10, -2, side * -11, 9);
       ctx.closePath();
       ctx.fill();
-      // Tiny white fluffy ear tuft
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
       ctx.moveTo(side * -6, 12);
@@ -945,9 +1674,51 @@ export class PianoCatCanvas {
       ctx.restore();
     }
 
-    const blinkPhase = now % 4_600;
-    const blink = blinkPhase < 95 ? Math.sin((blinkPhase / 95) * Math.PI) * 0.96 : 0;
-    const pattingTie = now < this.tiePatUntil;
+    // Unified plush cheek-to-chin head contour (distinct chin, zero swollen neck)
+    ctx.save();
+    ctx.shadowColor = 'rgba(54, 42, 28, 0.16)';
+    ctx.shadowBlur = 11;
+    ctx.shadowOffsetY = 4;
+    const headFur = ctx.createRadialGradient(0, -4, 14, 0, 6, 68);
+    headFur.addColorStop(0, '#ffffff');
+    headFur.addColorStop(0.78, '#fdfbf7');
+    headFur.addColorStop(1, '#f3eee4');
+    ctx.fillStyle = headFur;
+    ctx.beginPath();
+    ctx.moveTo(0, -40);
+    ctx.bezierCurveTo(26, -40, 48, -28, 53, -10);
+    ctx.bezierCurveTo(59, 2, 62, 11, 56, 20);
+    ctx.bezierCurveTo(47, 30, 24, 33, 0, 33);
+    ctx.bezierCurveTo(-24, 33, -47, 30, -56, 20);
+    ctx.bezierCurveTo(-62, 11, -59, 2, -53, -10);
+    ctx.bezierCurveTo(-48, -28, -26, -40, 0, -40);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.strokeStyle = 'rgba(202, 190, 174, 0.48)';
+    ctx.lineWidth = 1.05;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(0, 14, 34, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const blinkElapsed = now - this.blinkStartAt;
+    const blink =
+      blinkElapsed >= 0 && blinkElapsed < this.blinkDuration
+        ? Math.sin((blinkElapsed / this.blinkDuration) * Math.PI) * 0.96
+        : 0;
+    const petting = now < this.petUntil;
+    const serene = now < this.sereneUntil && !this.flippingPage;
+    const tieSatisfied =
+      (this.settling && this.settleProgress > 0.56 && this.settleProgress < 0.80) ||
+      (pattingTie && (now - this.tiePatStartAt) / MANUAL_TIE_DURATION_MS > 0.52);
+    const content = petting || serene || tieSatisfied;
+    const curious = this.flippingPage ? 0.72 : this.settling ? 0.42 : this.reading ? 0.56 : 0.30;
+
     drawLimeEyes(
       ctx,
       0,
@@ -955,24 +1726,23 @@ export class PianoCatCanvas {
       this.gazeX.x,
       this.gazeY.x,
       blink,
-      this.flippingPage ? 0.65 : 0.30,
+      curious,
       '#4b87cf',
-      pattingTie,
+      content,
     );
 
-    // Soft rosy cheek blushes.
-    ctx.fillStyle = 'rgba(244, 162, 174, 0.38)';
+    const blushAlpha = petting ? 0.55 : serene ? 0.48 : 0.38;
+    ctx.fillStyle = `rgba(244, 162, 174, ${blushAlpha})`;
     ctx.beginPath();
-    ctx.ellipse(-34, 13, 9.5, 5.2, 0, 0, Math.PI * 2);
-    ctx.ellipse(34, 13, 9.5, 5.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(-34, 11, 9.5, 5.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(34, 11, 9.5, 5.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Graceful delicate whiskers.
     ctx.strokeStyle = 'rgba(155, 146, 136, 0.62)';
     ctx.lineWidth = 1.05;
     ctx.lineCap = 'round';
     for (let i = 0; i < 3; i++) {
-      const wy = 13 + i * 5;
+      const wy = 11 + i * 5;
       ctx.beginPath();
       ctx.moveTo(-36, wy);
       ctx.quadraticCurveTo(-46, wy - 1, -55, wy + 2 + i * 1.4);
@@ -981,34 +1751,38 @@ export class PianoCatCanvas {
       ctx.stroke();
     }
 
-    // Cute sculpted coral-pink nose with tiny shine.
     ctx.fillStyle = '#ef8f9b';
     ctx.beginPath();
-    ctx.moveTo(-4.5, 9.5);
-    ctx.quadraticCurveTo(0, 7.5, 4.5, 9.5);
-    ctx.quadraticCurveTo(3.5, 14, 0, 14.8);
-    ctx.quadraticCurveTo(-3.5, 14, -4.5, 9.5);
+    ctx.moveTo(-4.5, 8.5);
+    ctx.quadraticCurveTo(0, 6.5, 4.5, 8.5);
+    ctx.quadraticCurveTo(3.5, 13, 0, 13.8);
+    ctx.quadraticCurveTo(-3.5, 13, -4.5, 8.5);
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
     ctx.beginPath();
-    ctx.ellipse(-1.2, 10.3, 1.3, 0.7, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(-1.2, 9.3, 1.3, 0.7, -0.3, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crisp cute :3 mouth.
+    if (content) {
+      // Tiny cute pink tongue-tip peek when happily purring/petted
+      ctx.fillStyle = '#f398a7';
+      ctx.beginPath();
+      ctx.ellipse(0, 20.8, 3.2, 2.5, 0, 0, Math.PI);
+      ctx.fill();
+    }
+
     ctx.strokeStyle = '#685954';
     ctx.lineWidth = 1.45;
     ctx.beginPath();
-    ctx.moveTo(-6.5, 17.5);
-    ctx.quadraticCurveTo(-3.2, 21.2, 0, 17.6);
-    ctx.quadraticCurveTo(3.2, 21.2, 6.5, 17.5);
+    ctx.moveTo(-6.5, 16.5);
+    ctx.quadraticCurveTo(-3.2, 20.2, 0, 16.6);
+    ctx.quadraticCurveTo(3.2, 20.2, 6.5, 16.5);
     ctx.stroke();
-    ctx.restore();
     ctx.restore();
   }
 
   private drawPiano(ctx: CanvasRenderingContext2D, now: number): void {
-    // Main grand-piano lacquered ebony case with glossy sheen.
     ctx.save();
     ctx.translate(PIANO.centerX, PIANO.y + PIANO.h * 0.5);
     ctx.shadowColor = 'rgba(46, 31, 18, 0.30)';
@@ -1029,7 +1803,6 @@ export class PianoCatCanvas {
     ctx.restore();
 
     ctx.save();
-    // Front keyslip lip closest to the cat (top edge of the keys).
     const keyslipGrad = ctx.createLinearGradient(0, PIANO.y, 0, PIANO.keyY - 2);
     keyslipGrad.addColorStop(0, '#1e1d22');
     keyslipGrad.addColorStop(1, '#121216');
@@ -1037,7 +1810,6 @@ export class PianoCatCanvas {
     roundRect(ctx, PIANO.x + 10, PIANO.y + 4, PIANO.w - 20, PIANO.keyY - PIANO.y - 6, 4);
     ctx.fill();
 
-    // Classic keybed recess + signature crimson acoustic-piano felt strip behind keys (viewer side).
     const bed = ctx.createLinearGradient(0, PIANO.keyY - 6, 0, PIANO.keyY + PIANO.keyH + 10);
     bed.addColorStop(0, '#0d0d10');
     bed.addColorStop(1, '#18171b');
@@ -1048,7 +1820,6 @@ export class PianoCatCanvas {
     ctx.fillStyle = '#8b1d2b';
     ctx.fillRect(PIANO.x + 13, PIANO.keyY + PIANO.keyH + 1, PIANO.w - 26, 4);
 
-    // Polished rosewood/mahogany cheekblocks flanking left and right ends of the keyboard.
     for (const side of ['left', 'right'] as const) {
       const cx = side === 'left' ? PIANO.x + 8 : PIANO.x + PIANO.w - 15;
       const cheekGrad = ctx.createLinearGradient(cx, PIANO.keyY, cx + 7, PIANO.keyY + PIANO.keyH);
@@ -1077,7 +1848,6 @@ export class PianoCatCanvas {
       ctx.fillStyle = topGrad;
       ctx.fill();
       if (black && !glow) {
-        // Subtle 3D bevel sheen on top of each black key.
         ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
         keyPath(ctx, {
           ...key,
@@ -1104,6 +1874,19 @@ export class PianoCatCanvas {
     for (const midi of WHITE_MIDIS) drawKey(midi, now);
     for (const midi of BLACK_MIDIS) drawKey(midi, now);
 
+    // Subtle warm golden keylight bounce onto the ebony fallboard above pressed keys
+    for (const [midi, press] of this.keyPresses) {
+      const pressAmount = clamp((press.until - now) / press.durationMs, 0, 1);
+      if (pressAmount <= 0.05) continue;
+      const key = keyGeometry(midi);
+      const kx = projectPianoX(key.x + key.w * 0.5);
+      const bounceGrad = ctx.createRadialGradient(kx, PIANO.keyY - 4, 2, kx, PIANO.keyY - 8, 28);
+      bounceGrad.addColorStop(0, `rgba(240, 194, 92, ${(pressAmount * 0.18).toFixed(3)})`);
+      bounceGrad.addColorStop(1, 'rgba(240, 194, 92, 0)');
+      ctx.fillStyle = bounceGrad;
+      ctx.fillRect(kx - 28, PIANO.y + 4, 56, 26);
+    }
+
     const backCase = ctx.createLinearGradient(0, PIANO.keyY + PIANO.keyH + 6, 0, PIANO.y + PIANO.h);
     backCase.addColorStop(0, '#17171b');
     backCase.addColorStop(0.45, '#252429');
@@ -1125,28 +1908,44 @@ export class PianoCatCanvas {
     ctx.lineTo(PIANO.x + PIANO.w - 14, PIANO.keyY + PIANO.keyH + 12);
     ctx.stroke();
 
-    // Brass maker emblem on the back of the piano facing the viewer.
     ctx.fillStyle = 'rgba(224, 188, 114, 0.78)';
     ctx.textAlign = 'center';
     ctx.font = '600 8.5px Georgia, serif';
-    ctx.fillText('PIANO  CAT', PIANO.centerX, PIANO.y + PIANO.h - 14);
+    ctx.fillText('♫  PIANO  CAT  ♫', PIANO.centerX, PIANO.y + PIANO.h - 14);
     ctx.restore();
   }
 
   private drawArms(ctx: CanvasRenderingContext2D, now: number): void {
     const breath = Math.sin(now * 0.0022) * 1.7;
-    const options = this.spineOptions(breath);
-    const shoulderY = 0.50;
-    const leftShoulder = spinePoint(shoulderY, breath, options);
-    const rightShoulder = spinePoint(shoulderY, breath, options);
+    const options = this.spineOptions();
+    const shoulder = spinePoint(0.47, breath, options);
 
-    const drawArm = (paw: Paw, shoulder: Vec2) => {
-      const sx = shoulder.x + (paw.side === 'left' ? -46 : 46);
+    const drawArm = (paw: Paw) => {
+      const sideSign = paw.side === 'left' ? -1 : 1;
+      const sx = shoulder.x + sideSign * 48;
       const sy = shoulder.y + 4;
       const px = paw.x.x;
       const py = paw.y.x;
-      const midX = (sx + px) * 0.5 + (paw.side === 'left' ? -26 : 26);
-      const midY = Math.max(sy, py) + 18;
+
+      // Adaptive elbow kinematics: naturally bend elbow outward for tie/page gestures
+      const playMidX = (sx + px) * 0.5 + sideSign * 24;
+      const playMidY = Math.max(sy, py) + 18;
+      let gestureMidX = playMidX;
+      let gestureMidY = playMidY;
+      if (paw.side === 'left' && py < sy + 24) {
+        gestureMidX = sx - 32;
+        gestureMidY = sy + 28;
+      } else if (paw.side === 'right') {
+        gestureMidX = (sx + px) * 0.5 + 32;
+        gestureMidY = Math.max(sy, py) + 10;
+      }
+      const midX = lerp(playMidX, gestureMidX, paw.poseBlend);
+      const midY = lerp(playMidY, gestureMidY, paw.poseBlend);
+
+      const tangentAngle = Math.atan2(py - midY, px - midX);
+      const dirX = Math.cos(tangentAngle);
+      const dirY = Math.sin(tangentAngle);
+
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -1156,105 +1955,143 @@ export class PianoCatCanvas {
       ctx.moveTo(sx, sy);
       ctx.quadraticCurveTo(midX, midY, px, py);
       ctx.stroke();
+
       ctx.strokeStyle = 'rgba(130, 144, 168, 0.30)';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(sx + (paw.side === 'left' ? -5 : 5), sy + 6);
+      ctx.moveTo(sx + sideSign * 5, sy + 6);
       ctx.quadraticCurveTo(midX, midY + 4, px, py - 2);
       ctx.stroke();
 
-      // Crisp white shirt cuff with tiny gold cufflink, then a pure-white fluffy paw.
-      const angle = paw.side === 'left' ? -0.15 : 0.15;
+      // Tangent-aligned white shirt cuff & gold cufflink right behind the wrist
+      const cuffX = px - dirX * 9;
+      const cuffY = py - dirY * 9;
+      ctx.save();
+      ctx.translate(cuffX, cuffY);
+      ctx.rotate(tangentAngle);
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.ellipse(px + (paw.side === 'left' ? 4 : -4), py + 1, 13, 7, angle, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 5.2, 11.8, 0, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = 'rgba(205, 212, 224, 0.85)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
       ctx.fillStyle = '#e0bc64';
       ctx.beginPath();
-      ctx.arc(px + (paw.side === 'left' ? 11 : -11), py + 2, 1.8, 0, Math.PI * 2);
+      ctx.arc(-0.5, sideSign * -6.5, 1.8, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
 
-      const pawGrad = ctx.createRadialGradient(px - 2, py - 3, 2, px, py, 16);
+      // Articulated pure-white paw blending cleanly from key orientation to gesture angle
+      const playPawAngle = sideSign * -0.14;
+      const gesturePawAngle = sideSign * 0.28;
+      const pawAngle = lerp(playPawAngle, gesturePawAngle, paw.poseBlend);
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(pawAngle);
+
+      const pawGrad = ctx.createRadialGradient(-2, -3, 2, 0, 0, 16);
       pawGrad.addColorStop(0, '#ffffff');
       pawGrad.addColorStop(1, '#f0ebe2');
       ctx.fillStyle = pawGrad;
       ctx.beginPath();
-      ctx.ellipse(px, py, 15.5, 10.5, angle, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 15.5, 10.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Subtle toe crease lines on the pure white paw.
+      // Subtle toe crease lines
       ctx.strokeStyle = 'rgba(195, 184, 170, 0.65)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(px - 4, py + 2);
-      ctx.lineTo(px - 5, py + 7);
-      ctx.moveTo(px + 4, py + 2);
-      ctx.lineTo(px + 5, py + 7);
+      ctx.moveTo(-4, 2);
+      ctx.lineTo(-5, 7);
+      ctx.moveTo(4, 2);
+      ctx.lineTo(5, 7);
       ctx.stroke();
 
       if (paw.glow > 0.02) {
-        ctx.globalAlpha = paw.glow * 0.72;
+        ctx.globalAlpha = paw.glow * 0.45;
         ctx.fillStyle = '#e5b54d';
         ctx.beginPath();
-        ctx.ellipse(px, py - 2, 7.5, 3.4, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, -2, 7.2, 3.2, 0, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
+
+      ctx.restore();
     };
 
-    drawArm(this.leftPaw, leftShoulder);
-    drawArm(this.rightPaw, rightShoulder);
+    drawArm(this.leftPaw);
+    drawArm(this.rightPaw);
   }
 
-  private drawPageTurn(ctx: CanvasRenderingContext2D, now: number): void {
-    const flip = this.pageTurnProgress;
-    if (!this.flippingPage || flip <= 0.03 || flip >= 0.97) return;
-    const edgeX = BOOK.x + BOOK.w * 0.5 + Math.cos(flip * Math.PI) * (BOOK.w * 0.44);
-    const edgeY = BOOK.y - 6 - Math.sin(flip * Math.PI) * 26;
-    ctx.save();
-    ctx.globalAlpha = Math.sin(flip * Math.PI) * 0.68;
+  private drawDancingNotes(ctx: CanvasRenderingContext2D, now: number): void {
+    for (const note of this.dancingNotes) {
+      const t = clamp((now - note.createdAt) / note.lifetime, 0, 1);
+      const popX =
+        t < 0.08
+          ? lerp(0.72, 1.15, t / 0.08)
+          : t < 0.16
+            ? lerp(1.15, 1.0, (t - 0.08) / 0.08)
+            : 1.0;
+      const popY =
+        t < 0.08
+          ? lerp(1.26, 0.88, t / 0.08)
+          : t < 0.16
+            ? lerp(0.88, 1.0, (t - 0.08) / 0.08)
+            : 1.0;
+      const shrink = t > 0.66 ? lerp(1.0, 0.72, (t - 0.66) / 0.34) : 1.0;
+      const bobY = Math.sin(t * Math.PI * 3.4 + note.phase) * 5.2 * (1 - t * 0.6);
+      const tiltRad = Math.sin(t * Math.PI * 3.6 + note.phase) * 0.24 * note.spinDir;
+      const alpha = t < 0.10 ? t / 0.10 : 1 - Math.max(0, (t - 0.66) / 0.34);
 
-    ctx.strokeStyle = 'rgba(205, 165, 86, 0.72)';
-    ctx.lineWidth = 1.3;
-    for (let i = 0; i < 2; i++) {
-      const radius = 12 + i * 8 + Math.sin(now * 0.015 + i) * 2;
-      ctx.beginPath();
-      ctx.arc(edgeX, edgeY, radius, -Math.PI * 0.85, -Math.PI * 0.15);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
+      const isMelody = note.hand === 'right';
+      const topColor = isMelody
+        ? note.highRegister
+          ? '#fff2b2'
+          : '#ffe082'
+        : '#fbc3cc';
+      const bottomColor = isMelody
+        ? note.highRegister
+          ? '#e3a83b'
+          : '#c98827'
+        : '#c45368';
+      const glowColor = isMelody
+        ? note.highRegister
+          ? 'rgba(255, 215, 110, 0.56)'
+          : 'rgba(235, 180, 72, 0.50)'
+        : 'rgba(225, 120, 140, 0.42)';
 
-  private drawBubbles(ctx: CanvasRenderingContext2D, now: number): void {
-    ctx.save();
-    for (const bubble of this.bubbles) {
-      const t = clamp((now - bubble.createdAt) / bubble.lifetime, 0, 1);
-      const y = bubble.y - t * 52;
-      const alpha = t < 0.12 ? t / 0.12 : 1 - Math.max(0, (t - 0.72) / 0.28);
-      ctx.globalAlpha = Math.max(0, alpha);
-      ctx.fillStyle = bubble.side === 'left' ? '#fff4cd' : '#f5e08d';
-      ctx.strokeStyle = 'rgba(169, 128, 54, 0.55)';
-      ctx.lineWidth = 1;
-      roundRect(ctx, bubble.x - 18, y - 11, 36, 22, 8);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#5f4927';
-      ctx.font = '700 10px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(bubble.label, bubble.x, y);
+      drawDancingNote(ctx, {
+        x: note.x,
+        y: note.y + bobY,
+        variant: note.variant,
+        accidental: note.accidental,
+        topColor,
+        bottomColor,
+        glowColor,
+        tiltRad,
+        scaleX: note.baseScale * popX * shrink,
+        scaleY: note.baseScale * popY * shrink,
+        alpha: Math.max(0, alpha),
+      });
     }
-    ctx.restore();
   }
 
   private drawSparkles(ctx: CanvasRenderingContext2D, now: number): void {
     ctx.save();
-    ctx.font = '700 14px Georgia, serif';
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     for (const sparkle of this.sparkles) {
       const t = clamp((now - sparkle.createdAt) / sparkle.lifetime, 0, 1);
-      ctx.globalAlpha = (1 - t) * 0.78;
-      ctx.fillStyle = t < 0.5 ? '#c89a48' : '#9f7b3f';
+      ctx.globalAlpha = (1 - t) * 0.82;
+      if (sparkle.kind === 'heart') {
+        ctx.fillStyle = '#eb8497';
+      } else if (sparkle.kind === 'glint') {
+        ctx.fillStyle = t < 0.5 ? '#f5d27a' : '#d5a448';
+      } else {
+        ctx.fillStyle = t < 0.5 ? '#c89a48' : '#9f7b3f';
+      }
       ctx.font = `700 ${sparkle.size}px Georgia, serif`;
       ctx.fillText(sparkle.glyph, sparkle.x, sparkle.y);
     }

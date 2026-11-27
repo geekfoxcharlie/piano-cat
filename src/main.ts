@@ -59,9 +59,10 @@ function updateUI(now = performance.now()): void {
     playing: '正在演奏',
     paused: '暂停点已保留',
   };
-  statePill.textContent = stateText[snapshot.state];
+  statePill.textContent = snapshot.settling ? '正了正领带' : stateText[snapshot.state];
   statePill.className = `hud-pill${snapshot.state === 'playing' ? ' playing' : snapshot.state === 'paused' ? ' paused' : ''}`;
   beatLabel.textContent = `${snapshot.currentBeat.toFixed(1)} / ${snapshot.score.totalBeats} 拍`;
+  beatLabel.title = snapshot.phraseLabel ?? snapshot.score.subtitle;
 }
 
 function selectScore(id: string): void {
@@ -108,7 +109,11 @@ function handleInput(event: PianoInputEvent): void {
       renderer.onMouseMove(event.nx, event.ny);
       break;
     case 'mouseDown':
-      renderer.onMouseDown(event.button);
+      renderer.onMouseDown(event.button, {
+        nx: event.nx,
+        ny: event.ny,
+        local: event.local,
+      });
       break;
   }
 }

@@ -7,7 +7,7 @@
 export type PianoInputEvent =
   | { kind: 'keyDown'; key: string; code: string; repeat?: boolean }
   | { kind: 'mouseMove'; nx: number; ny: number }
-  | { kind: 'mouseDown'; button: 'left' | 'right' };
+  | { kind: 'mouseDown'; button: 'left' | 'right'; nx?: number; ny?: number; local?: boolean };
 
 export type PianoInputHandler = (event: PianoInputEvent) => void;
 
@@ -29,6 +29,15 @@ export function attachBrowserInput(
 ): void {
   let dragStart: { x: number; y: number; started: boolean } | null = null;
 
+  const canvasNormalized = (event: PointerEvent): { nx: number; ny: number } | null => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    return {
+      nx: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+      ny: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+    };
+  };
+
   window.addEventListener('keydown', (event) => {
     const isTextInput =
       event.target instanceof HTMLElement &&
@@ -49,19 +58,20 @@ export function attachBrowserInput(
         onDragStart?.();
       }
     }
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return;
+    const pos = canvasNormalized(event);
+    if (!pos) return;
     onEvent({
       kind: 'mouseMove',
-      nx: (event.clientX - rect.left) / rect.width,
-      ny: (event.clientY - rect.top) / rect.height,
+      nx: pos.nx,
+      ny: pos.ny,
     });
   }, { passive: true });
 
   window.addEventListener('pointerdown', (event) => {
     if (isUiElement(event.target)) return;
     if (event.button === 2) {
-      onEvent({ kind: 'mouseDown', button: 'right' });
+      const pos = canvasNormalized(event);
+      onEvent({ kind: 'mouseDown', button: 'right', ...pos, local: true });
       return;
     }
     if (event.button === 0) {
@@ -74,7 +84,8 @@ export function attachBrowserInput(
     const wasDrag = dragStart.started;
     dragStart = null;
     if (!wasDrag && !isUiElement(event.target)) {
-      onEvent({ kind: 'mouseDown', button: 'left' });
+      const pos = canvasNormalized(event);
+      onEvent({ kind: 'mouseDown', button: 'left', ...pos, local: true });
     }
   }, { passive: true });
 

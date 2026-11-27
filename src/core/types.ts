@@ -1,4 +1,5 @@
 export type Hand = 'left' | 'right';
+export type AccidentalStyle = 'sharp' | 'flat';
 
 export interface ScoreNote {
   beat: number;
@@ -25,6 +26,7 @@ export interface Score {
   barBeats: number;
   totalBeats: number;
   unitBeats: number;
+  accidentalStyle: AccidentalStyle;
   phrases: ScorePhrase[];
   notes: ScoreNote[];
 }
@@ -35,6 +37,7 @@ export interface VisualNoteEvent {
   velocity: number;
   atMs: number;
   durationMs: number;
+  durationBeats: number;
   beat: number;
 }
 
@@ -56,4 +59,10 @@ export interface PlaybackSnapshot {
   queuedUnits: number;
   resetInMs: number;
   activeUnitStartBeat: number | null;
+  phraseLabel: string | null;
+  isFinalBar: boolean;
+  /** True during the breath before the first note of a sitting. */
+  settling: boolean;
+  /** 0 when the tie ritual begins, 1 as the hands are about to fall. */
+  settleProgress: number;
 }

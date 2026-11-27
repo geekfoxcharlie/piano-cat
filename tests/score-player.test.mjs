@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DEFAULT_SCORE_ID, SCORES, UNIT_BEATS, getDefaultScore } from '../src/music/scores.ts';
-import { RESET_AFTER_MS, ScorePlayer } from '../src/music/ScorePlayer.ts';
+import { ENTRANCE_PRELUDE_SEC, RESET_AFTER_MS, ScorePlayer } from '../src/music/ScorePlayer.ts';
 
 class FakePiano {
   constructor() {
@@ -27,7 +27,13 @@ test('ten structured scores compile with valid note events', () => {
   assert.equal(getDefaultScore().id, SCORES[0].id);
   assert.equal(getDefaultScore().title, 'D 大调卡农');
 
+  const expectedFlats = new Set(['nocturne-op9-2', 'clair-de-lune', 'liebestraum', 'pathetique']);
   for (const score of SCORES) {
+    assert.equal(
+      score.accidentalStyle,
+      expectedFlats.has(score.id) ? 'flat' : 'sharp',
+      `${score.id} should specify matching key accidental style`,
+    );
     const barCount = score.totalBeats / score.barBeats;
     assert.ok(barCount >= 24, `${score.id} should be a complete 24+ bar piece (got ${barCount} bars)`);
     assert.ok(score.totalBeats >= 64, `${score.id} should be a complete multi-phrase piece`);
@@ -91,13 +97,56 @@ test('one keystroke schedules one complete musical phrase and clips notes at its
   assert.equal(player.getSnapshot(1_000).cursorBeat, firstPhrase.endBeat);
   assert.ok(piano.scheduled.length >= 10);
   assert.ok(visuals.length >= 10);
+  assert.ok(visuals.every((event) => typeof event.durationBeats === 'number' && event.durationBeats > 0));
 
   const phraseBeats = firstPhrase.endBeat - firstPhrase.startBeat;
   const unitDurationSec = phraseBeats * (60 / score.bpm);
+  const lead = 0.025 + ENTRANCE_PRELUDE_SEC;
   assert.ok(unitDurationSec > 3);
-  assert.ok(piano.scheduled.every((note) => note.startSec >= 0.025 - 0.0001));
-  assert.ok(piano.scheduled.every((note) => note.startSec < 0.025 + unitDurationSec + 0.0001));
+  assert.ok(piano.scheduled.every((note) => note.startSec >= lead - 0.0001));
+  assert.ok(piano.scheduled.every((note) => note.startSec < lead + unitDurationSec + 0.0001));
   assert.ok(piano.scheduled.every((note) => note.durationSec <= unitDurationSec + 0.0001));
+  assert.equal(player.getSnapshot(1_000).settling, true);
+  assert.ok(player.getSnapshot(1_000).settleProgress < 0.05);
+  const duringPrelude = 1_000 + ENTRANCE_PRELUDE_SEC * 500;
+  assert.equal(player.getSnapshot(duringPrelude).settling, true);
+  assert.ok(player.getSnapshot(duringPrelude).settleProgress > 0.4);
+  assert.ok(player.getSnapshot(duringPrelude).settleProgress < 0.6);
+  const afterPrelude = 1_000 + ENTRANCE_PRELUDE_SEC * 1_000 + 40;
+  assert.equal(player.getSnapshot(afterPrelude).settling, false);
+  assert.equal(player.getSnapshot(afterPrelude).state, 'playing');
+  assert.equal(player.getSnapshot(afterPrelude).phraseLabel, firstPhrase.label);
+  assert.equal(player.getSnapshot(afterPrelude).isFinalBar, false);
+});
+
+test('a new sitting straightens the tie once; the next phrase and a reset behave differently', async () => {
+  const piano = new FakePiano();
+  const score = getDefaultScore();
+  const player = new ScorePlayer(piano, score);
+  piano.time = 2;
+  await player.trigger(2_000);
+
+  const phraseBeats = score.phrases[0].endBeat - score.phrases[0].startBeat;
+  const unitSec = phraseBeats * (60 / score.bpm);
+  const visualEnd = 2_000 + (0.025 + ENTRANCE_PRELUDE_SEC + unitSec) * 1_000;
+  const resumeAt = visualEnd + 500;
+  piano.time = resumeAt / 1_000;
+  const before = piano.scheduled.length;
+  await player.trigger(resumeAt);
+  const continued = piano.scheduled.slice(before);
+  const continuedStart = Math.min(...continued.map((note) => note.startSec));
+  assert.ok(Math.abs(continuedStart - (piano.time + 0.025)) < 0.02);
+  assert.equal(player.getSnapshot(resumeAt).settling, false);
+
+  player.reset();
+  const restartAt = resumeAt + 20;
+  piano.time = restartAt / 1_000;
+  const marked = piano.scheduled.length;
+  await player.trigger(restartAt);
+  const restarted = piano.scheduled.slice(marked);
+  const restartStart = Math.min(...restarted.map((note) => note.startSec));
+  assert.ok(Math.abs(restartStart - (piano.time + 0.025 + ENTRANCE_PRELUDE_SEC)) < 0.02);
+  assert.equal(player.getSnapshot(restartAt).settling, true);
 });
 
 test('a short pause resumes from the exact score cursor', async () => {
@@ -113,7 +162,7 @@ test('a short pause resumes from the exact score cursor', async () => {
 
   // Wait until the whole first phrase has finished, but stay under the reset threshold.
   const segmentMs = (firstPhrase.endBeat - firstPhrase.startBeat) * (60 / score.bpm) * 1_000;
-  const resumeAt = 1_000 + segmentMs + 700;
+  const resumeAt = 1_000 + ENTRANCE_PRELUDE_SEC * 1_000 + segmentMs + 700;
   piano.time = resumeAt / 1_000;
   player.tick(resumeAt);
   assert.equal(player.getSnapshot(resumeAt).state, 'paused');
@@ -182,4 +231,23 @@ test('idle reset waits until queued melody segments finish', async () => {
   assert.equal(player.getSnapshot(checkAt).cursorBeat, expectedCursor);
   assert.equal(piano.stopCalls, 0);
   assert.ok(player.getSnapshot(checkAt).resetInMs > 0);
+});
+
+test('isFinalBar becomes true while playing the last bar of a score', async () => {
+  const piano = new FakePiano();
+  const score = getDefaultScore();
+  const player = new ScorePlayer(piano, score);
+
+  let currentMs = 1_000;
+  for (let i = 0; i < score.phrases.length; i++) {
+    piano.time = currentMs / 1_000;
+    const unit = await player.trigger(currentMs);
+    assert.ok(unit);
+    currentMs = unit.visualEndMs - 120;
+  }
+  const finalBarMs = currentMs;
+  const snapshot = player.getSnapshot(finalBarMs);
+  assert.equal(snapshot.state, 'playing');
+  assert.equal(snapshot.isFinalBar, true);
+  assert.equal(snapshot.phraseLabel, score.phrases.at(-1).label);
 });

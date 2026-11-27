@@ -1,4 +1,4 @@
-import type { Score, ScoreNote, ScorePhrase } from '../core/types.ts';
+import type { AccidentalStyle, Score, ScoreNote, ScorePhrase } from '../core/types.ts';
 
 export const UNIT_BEATS = 8;
 export const DEFAULT_SCORE_ID = 'canon-in-d';
@@ -20,6 +20,7 @@ interface PieceDefinition {
   bpm: number;
   meter: number;
   meterLabel?: string;
+  accidentalStyle?: AccidentalStyle;
   phrases: readonly PhraseSpec[];
   /** Bar-by-bar melody notation; every bar must sum to exact `barBeats`. */
   bars: readonly string[];
@@ -321,6 +322,8 @@ function compilePhrases(
   return phrases;
 }
 
+const FLAT_PIECES = new Set(['nocturne-op9-2', 'clair-de-lune', 'liebestraum', 'pathetique']);
+
 function compileScore(definition: PieceDefinition): Score {
   const barBeats = definition.meter === 6 ? 3 : definition.meter;
   const { notes: melody, totalBeats } = parseBars(definition.id, definition.bars, barBeats);
@@ -332,6 +335,8 @@ function compileScore(definition: PieceDefinition): Score {
     barBeats,
   );
   const phrases = compilePhrases(definition.id, definition.phrases, barBeats, totalBeats);
+  const accidentalStyle: AccidentalStyle =
+    definition.accidentalStyle ?? (FLAT_PIECES.has(definition.id) ? 'flat' : 'sharp');
   return {
     id: definition.id,
     title: definition.title,
@@ -343,6 +348,7 @@ function compileScore(definition: PieceDefinition): Score {
     barBeats,
     totalBeats,
     unitBeats: phrases[0] ? phrases[0].endBeat - phrases[0].startBeat : unitBeatsForMeter(barBeats),
+    accidentalStyle,
     phrases,
     notes: [...bass, ...melody].sort((a, b) => a.beat - b.beat || b.midi - a.midi),
   };

@@ -7,6 +7,12 @@ import type {
 
 export const RESET_AFTER_MS = 60_000;
 export const MAX_QUEUED_UNITS = 2;
+/**
+ * Quiet upbeat before a new sitting, long enough for the cat to straighten
+ * its tie and only then let the hands fall. Continuing the same piece does
+ * not bow again; a reset, a new score, or the long idle return does.
+ */
+export const ENTRANCE_PRELUDE_SEC = 0.72;
 
 interface ScheduledUnit {
   startBeat: number;
@@ -14,6 +20,7 @@ interface ScheduledUnit {
   phraseLabel: string;
   visualStartMs: number;
   visualEndMs: number;
+  entrance: boolean;
 }
 
 /**
@@ -34,6 +41,8 @@ export class ScorePlayer {
   private queueEndSec = 0;
   private lastInputAtMs = Number.NEGATIVE_INFINITY;
   private units: ScheduledUnit[] = [];
+  /** Stays open until the score is reset, so a phrase boundary is not a new concert. */
+  private sittingOpen = false;
 
   constructor(scheduler: PianoScheduler, score: Score) {
     this.scheduler = scheduler;
@@ -55,6 +64,7 @@ export class ScorePlayer {
     this.queueEndSec = this.scheduler.now();
     this.lastInputAtMs = Number.NEGATIVE_INFINITY;
     this.units = [];
+    this.sittingOpen = false;
   }
 
   /** Called from the animation tick so an idle score visibly returns to its beginning. */
@@ -85,7 +95,9 @@ export class ScorePlayer {
       return null;
     }
 
-    this.queueEndSec = Math.max(this.queueEndSec, audioNow + 0.025);
+    const entrance = pending === 0 && !this.sittingOpen;
+    const preludeSec = entrance ? ENTRANCE_PRELUDE_SEC : 0;
+    this.queueEndSec = Math.max(this.queueEndSec, audioNow + 0.025 + preludeSec);
     const localStartBeat = this.cursorBeat % this.score.totalBeats;
     const phrase =
       this.score.phrases.find(
@@ -120,6 +132,7 @@ export class ScorePlayer {
             velocity: note.velocity,
             atMs,
             durationMs: durationSec * 1_000,
+            durationBeats: clippedBeats,
             beat: noteBeat % this.score.totalBeats,
           });
         }
@@ -133,8 +146,10 @@ export class ScorePlayer {
       phraseLabel: phrase.label,
       visualStartMs: unitStartMs,
       visualEndMs,
+      entrance,
     };
     this.units.push(unit);
+    this.sittingOpen = true;
     this.queueEndSec += unitDurationSec;
     this.cursorBeat = localEndBeat % this.score.totalBeats;
     this.lastInputAtMs = nowMs;
@@ -167,6 +182,16 @@ export class ScorePlayer {
       0,
       ...this.units.map((unit) => unit.visualEndMs - nowMs),
     );
+    const entranceUnit = activeUnit
+      ? undefined
+      : this.units.find((unit) => unit.entrance && nowMs < unit.visualStartMs);
+    const settleProgress = entranceUnit
+      ? Math.max(0, Math.min(1, 1 - (entranceUnit.visualStartMs - nowMs) / (ENTRANCE_PRELUDE_SEC * 1_000)))
+      : 0;
+
+    const isFinalBar = Boolean(
+      activeUnit && currentBeat >= this.score.totalBeats - this.score.barBeats,
+    );
 
     return {
       state,
@@ -176,6 +201,10 @@ export class ScorePlayer {
       queuedUnits,
       resetInMs: Math.max(idleResetInMs, playbackRemainingMs),
       activeUnitStartBeat: activeUnit?.startBeat ?? null,
+      phraseLabel: activeUnit?.phraseLabel ?? null,
+      isFinalBar,
+      settling: Boolean(entranceUnit),
+      settleProgress,
     };
   }
 }

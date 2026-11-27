@@ -47,19 +47,16 @@ export class Spring {
   }
 }
 
-// Balanced cute-aristocrat cat silhouette half-width profile.
-// t = 0.0 (ear tips) -> t = 1.0 (bottom base behind the piano).
+// Sleek aristocratic torso profile: slender neck tapering into tailored tuxedo shoulders.
+// t = 0.33 (slender neck tucked cleanly under sculpted head) -> t = 1.00 (base behind piano).
 export const BODY_SLICES: ReadonlyArray<{ t: number; hw: number }> = [
-  { t: 0.12, hw: 51 },
-  { t: 0.21, hw: 61 },
-  { t: 0.30, hw: 65 },
-  { t: 0.38, hw: 50 },
-  { t: 0.47, hw: 54 },
-  { t: 0.57, hw: 62 },
-  { t: 0.68, hw: 68 },
-  { t: 0.79, hw: 70 },
-  { t: 0.90, hw: 66 },
-  { t: 0.97, hw: 56 },
+  { t: 0.33, hw: 24 },
+  { t: 0.42, hw: 54 },
+  { t: 0.50, hw: 60 },
+  { t: 0.60, hw: 64 },
+  { t: 0.72, hw: 68 },
+  { t: 0.84, hw: 68 },
+  { t: 0.94, hw: 59 },
   { t: 1.00, hw: 46 },
 ];
 
